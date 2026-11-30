@@ -5,6 +5,7 @@
 //
 //	mockgen -source ../common.go -destination mock_backuprestore.go -write_generate_directive
 //
+
 // Package mock_backuprestore is a generated GoMock package.
 package mock_backuprestore
 
@@ -23,6 +24,7 @@ import (
 type MockBackuperRestorer struct {
 	ctrl     *gomock.Controller
 	recorder *MockBackuperRestorerMockRecorder
+	isgomock struct{}
 }
 
 // MockBackuperRestorerMockRecorder is the mock recorder for MockBackuperRestorer.
