@@ -34,6 +34,7 @@ import (
 	"github.com/go-logr/logr"
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
 	"github.com/openshift-kni/lifecycle-agent/utils"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1041,7 +1042,7 @@ func explicitlyAssignedNodePorts(resource *unstructured.Unstructured) (names set
 	names = sets.New[string]()
 	unnamed = sets.New[int]()
 
-	if lastApplied, ok := resource.GetAnnotations()["kubectl.kubernetes.io/last-applied-configuration"]; ok {
+	if lastApplied, ok := resource.GetAnnotations()[corev1.LastAppliedConfigAnnotation]; ok {
 		collectLastAppliedNodePorts(lastApplied, names, unnamed)
 		return names, unnamed
 	}
