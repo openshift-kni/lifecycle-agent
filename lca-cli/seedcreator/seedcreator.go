@@ -152,6 +152,13 @@ func (s *SeedCreator) CreateSeedImage() error {
 	s.log.Info("Creating seed image")
 	ctx := context.TODO()
 
+	// Remove any state left over from a previous seed-generation attempt (e.g.
+	// after an external kill or cancellation) so stale RunOnce marker files and
+	// partial backups cannot cause steps of this attempt to be skipped.
+	if err := s.cleanPreviousAttemptState(); err != nil {
+		return fmt.Errorf("failed to clean up state from previous seed generation attempts: %w", err)
+	}
+
 	if err := s.copyConfigurationFiles(); err != nil {
 		return fmt.Errorf("failed to add configuration files: %w", err)
 	}
@@ -243,6 +250,22 @@ func (s *SeedCreator) CreateSeedImage() error {
 	clusterInfoJSON := string(clusterInfoJSONSBytes)
 	if err := s.createAndPushSeedImage(clusterInfoJSON); err != nil {
 		return fmt.Errorf("failed to create and push seed image: %w", err)
+	}
+
+	return nil
+}
+
+// cleanPreviousAttemptState removes the temporary state directories used while
+// creating a seed image. RunOnce marker files are not scoped to a seed-generation
+// attempt, so leftovers from a previous attempt on the same node would otherwise
+// make RunOnce skip required steps and produce a corrupt or incomplete seed image.
+func (s *SeedCreator) cleanPreviousAttemptState() error {
+	folders := []string{s.backupDir, s.paths.BackupChecksDir, s.paths.BackupCertsDir}
+	for _, folder := range folders {
+		s.log.Infof("Removing %s folder", folder)
+		if err := os.RemoveAll(folder); err != nil {
+			return fmt.Errorf("failed to remove %s: %w", folder, err)
+		}
 	}
 
 	return nil
