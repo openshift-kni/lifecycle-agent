@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/openshift-kni/lifecycle-agent/lca-cli/ops"
@@ -609,7 +610,7 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 	case kbatch.JobComplete:
 		// stop prep stage stateroot phase timing
 		utils.StopPhase(r.Client, r.Log, ibu, PrepPhaseStateroot)
-		r.Log.Info("Stateroot job completed successfully", "completion time", staterootSetupJob.Status.CompletionTime, "total time", staterootSetupJob.Status.CompletionTime.Sub(staterootSetupJob.Status.StartTime.Time))
+		r.Log.Info("Stateroot job completed successfully", jobCompletionLogValues(staterootSetupJob)...)
 	}
 
 	r.Log.Info("Fetching precache job")
@@ -645,12 +646,25 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 	case kbatch.JobComplete:
 		// stop prep stage precache phase timing
 		utils.StopPhase(r.Client, r.Log, ibu, PrepPhasePrecache)
-		r.Log.Info("Precache job completed successfully", "completion time", precacheJob.Status.CompletionTime, "total time", precacheJob.Status.CompletionTime.Sub(precacheJob.Status.StartTime.Time))
+		r.Log.Info("Precache job completed successfully", jobCompletionLogValues(precacheJob)...)
 	}
 
 	r.Log.Info("All jobs completed successfully")
 	utils.StopStageHistory(r.Client, r.Log, ibu) // stop prep history timing
 	return prepSuccessDoNotRequeue(r.Log, ibu)
+}
+
+// jobCompletionLogValues returns the logr key/value pairs describing a finished
+// job's completion time and total duration. The completion time is formatted
+// as a string and tolerates a nil value, which would otherwise panic when the
+// *metav1.Time is dereferenced.
+func jobCompletionLogValues(job *kbatch.Job) []any {
+	completionTime, totalTime := "unknown", "unknown"
+	if job.Status.CompletionTime != nil {
+		completionTime = job.Status.CompletionTime.Format(time.RFC3339)
+		totalTime = job.Status.CompletionTime.Sub(job.Status.StartTime.Time).String()
+	}
+	return []any{"completion time", completionTime, "total time", totalTime}
 }
 
 // prepInProgressRequeue helper function to stop everything when fail detected

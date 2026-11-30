@@ -5,6 +5,7 @@
 //
 //	mockgen -source=reboot.go -package=reboot -destination=mock_reboot.go
 //
+
 // Package reboot is a generated GoMock package.
 package reboot
 
@@ -18,6 +19,7 @@ import (
 type MockRebootIntf struct {
 	ctrl     *gomock.Controller
 	recorder *MockRebootIntfMockRecorder
+	isgomock struct{}
 }
 
 // MockRebootIntfMockRecorder is the mock recorder for MockRebootIntf.
