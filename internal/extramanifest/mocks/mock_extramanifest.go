@@ -5,6 +5,7 @@
 //
 //	mockgen -source ../extramanifest.go -destination mock_extramanifest.go -write_generate_directive
 //
+
 // Package mock_extramanifest is a generated GoMock package.
 package mock_extramanifest
 
@@ -23,6 +24,7 @@ import (
 type MockEManifestHandler struct {
 	ctrl     *gomock.Controller
 	recorder *MockEManifestHandlerMockRecorder
+	isgomock struct{}
 }
 
 // MockEManifestHandlerMockRecorder is the mock recorder for MockEManifestHandler.

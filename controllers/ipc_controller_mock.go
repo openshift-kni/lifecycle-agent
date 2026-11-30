@@ -5,6 +5,7 @@
 //
 //	mockgen -source=ipc_controller.go -package=controllers -destination=ipc_controller_mock.go
 //
+
 // Package controllers is a generated GoMock package.
 package controllers
 
@@ -22,6 +23,7 @@ import (
 type MockIPConfigTwoPhaseHandlerInterface struct {
 	ctrl     *gomock.Controller
 	recorder *MockIPConfigTwoPhaseHandlerInterfaceMockRecorder
+	isgomock struct{}
 }
 
 // MockIPConfigTwoPhaseHandlerInterfaceMockRecorder is the mock recorder for MockIPConfigTwoPhaseHandlerInterface.
@@ -75,6 +77,7 @@ func (mr *MockIPConfigTwoPhaseHandlerInterfaceMockRecorder) PrePivot(ctx, ipc, l
 type MockIPConfigStageHandler struct {
 	ctrl     *gomock.Controller
 	recorder *MockIPConfigStageHandlerMockRecorder
+	isgomock struct{}
 }
 
 // MockIPConfigStageHandlerMockRecorder is the mock recorder for MockIPConfigStageHandler.

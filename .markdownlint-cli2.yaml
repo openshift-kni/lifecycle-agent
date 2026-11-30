@@ -1,6 +1,10 @@
 ---
 # See https://github.com/DavidAnson/markdownlint#optionsconfig
 # and https://github.com/DavidAnson/markdownlint-cli2
+# Local tool installs land in ./bin; their vendored Python/Node packages ship
+# their own LICENSE.md files, which should not be linted.
+ignores:
+  - "bin/**"
 config:
   emphasis-style: true
   line-length:

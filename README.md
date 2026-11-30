@@ -29,7 +29,7 @@ backup-restore preserves application and platform state across the upgrade.
 All CRDs are cluster-scoped singletons under `lca.openshift.io/v1`:
 
 | CRD | Singleton Name | Description |
-|-----|---------------|-------------|
+| --- | --- | --- |
 | `ImageBasedUpgrade` | `upgrade` | Manages the upgrade lifecycle through stages |
 | `SeedGenerator` | `seedimage` | Triggers seed image creation from a running SNO |
 | `IPConfig` | `ipconfig` | Manages IP configuration changes during upgrades |
