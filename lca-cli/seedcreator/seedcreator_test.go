@@ -1015,7 +1015,9 @@ func TestCreateSeedImage(t *testing.T) {
 	})
 
 	t.Run("clears stale state from a previous attempt", func(t *testing.T) {
-		env := newTestEnv(t, newClusterClient())
+		env := newTestEnv(t, newClusterClient(), func(o *Options) {
+			o.RecertSkipValidation = false
+		})
 		setupServiceFixture(env, "foo.service", "unit")
 
 		// Simulate leftovers from a previous attempt that was killed externally:
@@ -1038,6 +1040,7 @@ func TestCreateSeedImage(t *testing.T) {
 		// All guarded steps must run despite the stale markers; the strict mock
 		// expectations fail the test if any step is skipped.
 		expectCreateSeedImageMocks(env, nil)
+		expectCreateSeedImageRecertMocks(env, false, nil)
 
 		assert.NoError(t, env.seedCreator.CreateSeedImage())
 		assert.NoFileExists(t, staleBackupFile)
