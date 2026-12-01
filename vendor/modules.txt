@@ -4,14 +4,6 @@ cel.dev/expr
 # dario.cat/mergo v1.0.2
 ## explicit; go 1.13
 dario.cat/mergo
-# github.com/Azure/ARO-RP v0.0.0-20250602035759-0693f32d5ccc
-## explicit; go 1.22.9
-github.com/Azure/ARO-RP/pkg/operator/apis/aro.openshift.io/v1alpha1
-github.com/Azure/ARO-RP/pkg/operator/apis/preview.aro.openshift.io/v1alpha1
-github.com/Azure/ARO-RP/pkg/operator/clientset/versioned
-github.com/Azure/ARO-RP/pkg/operator/clientset/versioned/scheme
-github.com/Azure/ARO-RP/pkg/operator/clientset/versioned/typed/aro.openshift.io/v1alpha1
-github.com/Azure/ARO-RP/pkg/operator/clientset/versioned/typed/preview.aro.openshift.io/v1alpha1
 # github.com/BurntSushi/toml v1.6.0
 ## explicit; go 1.18
 github.com/BurntSushi/toml
@@ -58,9 +50,6 @@ github.com/VividCortex/ewma
 # github.com/acarl005/stripansi v0.0.0-20180116102854-5a71ef0e047d
 ## explicit
 github.com/acarl005/stripansi
-# github.com/ajeddeloh/go-json v0.0.0-20200220154158-5ae607161559
-## explicit
-github.com/ajeddeloh/go-json
 # github.com/antlr4-go/antlr/v4 v4.13.1
 ## explicit; go 1.22
 github.com/antlr4-go/antlr/v4
@@ -154,41 +143,9 @@ github.com/coreos/go-json
 # github.com/coreos/go-semver v0.3.1
 ## explicit; go 1.8
 github.com/coreos/go-semver/semver
-# github.com/coreos/go-systemd v0.0.0-20190719114852-fd7a80b32e1f
-## explicit
-github.com/coreos/go-systemd/unit
 # github.com/coreos/go-systemd/v22 v22.7.0
 ## explicit; go 1.23
 github.com/coreos/go-systemd/v22/unit
-# github.com/coreos/ign-converter v0.0.0-20241125185625-2f773079ca81
-## explicit; go 1.18
-github.com/coreos/ign-converter/translate/v23tov30
-github.com/coreos/ign-converter/translate/v32tov22
-github.com/coreos/ign-converter/translate/v32tov31
-github.com/coreos/ign-converter/translate/v33tov32
-github.com/coreos/ign-converter/translate/v34tov33
-github.com/coreos/ign-converter/translate/v35tov34
-github.com/coreos/ign-converter/util
-# github.com/coreos/ignition v0.35.0
-## explicit
-github.com/coreos/ignition/config/shared/errors
-github.com/coreos/ignition/config/shared/validations
-github.com/coreos/ignition/config/util
-github.com/coreos/ignition/config/v1
-github.com/coreos/ignition/config/v1/types
-github.com/coreos/ignition/config/v2_0
-github.com/coreos/ignition/config/v2_0/types
-github.com/coreos/ignition/config/v2_1
-github.com/coreos/ignition/config/v2_1/types
-github.com/coreos/ignition/config/v2_2
-github.com/coreos/ignition/config/v2_2/types
-github.com/coreos/ignition/config/v2_3
-github.com/coreos/ignition/config/v2_3/types
-github.com/coreos/ignition/config/v2_5_experimental/types
-github.com/coreos/ignition/config/validate
-github.com/coreos/ignition/config/validate/astjson
-github.com/coreos/ignition/config/validate/astnode
-github.com/coreos/ignition/config/validate/report
 # github.com/coreos/ignition/v2 v2.28.0
 ## explicit; go 1.25.0
 github.com/coreos/ignition/v2/butane/base/util
@@ -366,9 +323,6 @@ github.com/fsnotify/fsnotify/internal
 # github.com/fxamacker/cbor/v2 v2.9.4
 ## explicit; go 1.20
 github.com/fxamacker/cbor/v2
-# github.com/ghodss/yaml v1.0.1-0.20190212211648-25d852aebe32
-## explicit
-github.com/ghodss/yaml
 # github.com/go-jose/go-jose/v4 v4.1.6
 ## explicit; go 1.24.0
 github.com/go-jose/go-jose/v4
@@ -432,6 +386,8 @@ github.com/go-openapi/swag/typeutils
 # github.com/go-openapi/swag/yamlutils v0.29.2
 ## explicit; go 1.26.0
 github.com/go-openapi/swag/yamlutils
+# github.com/go-test/deep v1.1.1
+## explicit; go 1.16
 # github.com/golang/mock v1.6.0
 ## explicit; go 1.11
 github.com/golang/mock/gomock
@@ -468,13 +424,6 @@ github.com/google/gnostic-models/extensions
 github.com/google/gnostic-models/jsonschema
 github.com/google/gnostic-models/openapiv2
 github.com/google/gnostic-models/openapiv3
-# github.com/google/go-cmp v0.7.0
-## explicit; go 1.21
-github.com/google/go-cmp/cmp
-github.com/google/go-cmp/cmp/internal/diff
-github.com/google/go-cmp/cmp/internal/flags
-github.com/google/go-cmp/cmp/internal/function
-github.com/google/go-cmp/cmp/internal/value
 # github.com/google/go-containerregistry v0.22.1
 ## explicit; go 1.25.0
 github.com/google/go-containerregistry/pkg/name
@@ -495,17 +444,14 @@ github.com/grpc-ecosystem/grpc-gateway/v2/utilities
 # github.com/huandu/xstrings v1.6.2
 ## explicit; go 1.12
 github.com/huandu/xstrings
-# github.com/imdario/mergo v1.0.0 => github.com/imdario/mergo v0.3.16
-## explicit; go 1.13
-github.com/imdario/mergo
 # github.com/inconshreveable/mousetrap v1.1.0
 ## explicit; go 1.18
 github.com/inconshreveable/mousetrap
 # github.com/json-iterator/go v1.1.12
 ## explicit; go 1.12
 github.com/json-iterator/go
-# github.com/k8snetworkplumbingwg/sriov-network-operator v1.6.0
-## explicit; go 1.23.0
+# github.com/k8snetworkplumbingwg/sriov-network-operator v1.7.0
+## explicit; go 1.26.5
 github.com/k8snetworkplumbingwg/sriov-network-operator/api/v1
 github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/consts
 github.com/k8snetworkplumbingwg/sriov-network-operator/pkg/featuregate
@@ -582,199 +528,21 @@ github.com/opencontainers/selinux/go-selinux/label
 github.com/opencontainers/selinux/pkg/pwalkdir
 # github.com/openshift/api v0.0.0-20261017003925-24b2699a9b32
 ## explicit; go 1.26.0
-github.com/openshift/api
-github.com/openshift/api/annotations
-github.com/openshift/api/apiextensions
-github.com/openshift/api/apiextensions/v1alpha1
-github.com/openshift/api/apiserver
-github.com/openshift/api/apiserver/v1
-github.com/openshift/api/apps
-github.com/openshift/api/apps/v1
-github.com/openshift/api/authentication
-github.com/openshift/api/authentication/v1alpha1
-github.com/openshift/api/authorization
-github.com/openshift/api/authorization/v1
-github.com/openshift/api/build
-github.com/openshift/api/build/v1
-github.com/openshift/api/cloudnetwork
-github.com/openshift/api/cloudnetwork/v1
-github.com/openshift/api/config
 github.com/openshift/api/config/v1
-github.com/openshift/api/config/v1alpha1
-github.com/openshift/api/config/v1alpha2
-github.com/openshift/api/console
-github.com/openshift/api/console/v1
-github.com/openshift/api/etcd
-github.com/openshift/api/etcd/v1
-github.com/openshift/api/etcd/v1alpha1
-github.com/openshift/api/helm
-github.com/openshift/api/helm/v1beta1
-github.com/openshift/api/image
-github.com/openshift/api/image/docker10
-github.com/openshift/api/image/dockerpre012
-github.com/openshift/api/image/v1
-github.com/openshift/api/imageregistry
-github.com/openshift/api/imageregistry/v1
-github.com/openshift/api/kubecontrolplane
-github.com/openshift/api/kubecontrolplane/v1
-github.com/openshift/api/legacyconfig/v1
-github.com/openshift/api/machine
-github.com/openshift/api/machine/v1
-github.com/openshift/api/machine/v1alpha1
-github.com/openshift/api/machine/v1beta1
 github.com/openshift/api/machineconfiguration/v1
-github.com/openshift/api/machineconfiguration/v1alpha1
-github.com/openshift/api/monitoring
-github.com/openshift/api/monitoring/v1
-github.com/openshift/api/network
-github.com/openshift/api/network/v1
-github.com/openshift/api/network/v1alpha1
-github.com/openshift/api/networkoperator
-github.com/openshift/api/networkoperator/v1
-github.com/openshift/api/oauth
-github.com/openshift/api/oauth/v1
-github.com/openshift/api/openshiftcontrolplane
-github.com/openshift/api/openshiftcontrolplane/v1
-github.com/openshift/api/operator
 github.com/openshift/api/operator/v1
 github.com/openshift/api/operator/v1alpha1
-github.com/openshift/api/operatorcontrolplane
-github.com/openshift/api/operatorcontrolplane/v1alpha1
-github.com/openshift/api/osin
-github.com/openshift/api/osin/v1
-github.com/openshift/api/pkg/serialization
-github.com/openshift/api/project
-github.com/openshift/api/project/v1
-github.com/openshift/api/quota
-github.com/openshift/api/quota/v1
-github.com/openshift/api/route
-github.com/openshift/api/route/v1
-github.com/openshift/api/samples
-github.com/openshift/api/samples/v1
-github.com/openshift/api/security
-github.com/openshift/api/security/v1
-github.com/openshift/api/servicecertsigner
-github.com/openshift/api/servicecertsigner/v1alpha1
-github.com/openshift/api/sharedresource
-github.com/openshift/api/sharedresource/v1alpha1
-github.com/openshift/api/template
-github.com/openshift/api/template/v1
-github.com/openshift/api/user
-github.com/openshift/api/user/v1
 # github.com/openshift/assisted-image-service v0.0.0-20240528153439-08336d4322dc
 ## explicit; go 1.21
 github.com/openshift/assisted-image-service/pkg/isoeditor
 github.com/openshift/assisted-image-service/pkg/overlay
-# github.com/openshift/client-go v0.0.0-20261006222332-348fc1ca8bb1
-## explicit; go 1.26.0
-github.com/openshift/client-go/build/applyconfigurations/build/v1
-github.com/openshift/client-go/build/applyconfigurations/internal
-github.com/openshift/client-go/build/clientset/versioned
-github.com/openshift/client-go/build/clientset/versioned/scheme
-github.com/openshift/client-go/build/clientset/versioned/typed/build/v1
-github.com/openshift/client-go/config/applyconfigurations/config/v1
-github.com/openshift/client-go/config/applyconfigurations/config/v1alpha1
-github.com/openshift/client-go/config/applyconfigurations/config/v1alpha2
-github.com/openshift/client-go/config/applyconfigurations/internal
-github.com/openshift/client-go/config/clientset/versioned
-github.com/openshift/client-go/config/clientset/versioned/scheme
-github.com/openshift/client-go/config/clientset/versioned/typed/config/v1
-github.com/openshift/client-go/config/clientset/versioned/typed/config/v1alpha1
-github.com/openshift/client-go/config/clientset/versioned/typed/config/v1alpha2
-github.com/openshift/client-go/config/informers/externalversions
-github.com/openshift/client-go/config/informers/externalversions/config
-github.com/openshift/client-go/config/informers/externalversions/config/v1
-github.com/openshift/client-go/config/informers/externalversions/config/v1alpha1
-github.com/openshift/client-go/config/informers/externalversions/config/v1alpha2
-github.com/openshift/client-go/config/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/config/listers/config/v1
-github.com/openshift/client-go/config/listers/config/v1alpha1
-github.com/openshift/client-go/config/listers/config/v1alpha2
-github.com/openshift/client-go/image/applyconfigurations/image/v1
-github.com/openshift/client-go/image/applyconfigurations/internal
-github.com/openshift/client-go/image/clientset/versioned
-github.com/openshift/client-go/image/clientset/versioned/scheme
-github.com/openshift/client-go/image/clientset/versioned/typed/image/v1
-github.com/openshift/client-go/image/informers/externalversions
-github.com/openshift/client-go/image/informers/externalversions/image
-github.com/openshift/client-go/image/informers/externalversions/image/v1
-github.com/openshift/client-go/image/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/image/listers/image/v1
-github.com/openshift/client-go/machine/applyconfigurations/internal
-github.com/openshift/client-go/machine/applyconfigurations/machine/v1
-github.com/openshift/client-go/machine/applyconfigurations/machine/v1beta1
-github.com/openshift/client-go/machine/clientset/versioned
-github.com/openshift/client-go/machine/clientset/versioned/scheme
-github.com/openshift/client-go/machine/clientset/versioned/typed/machine/v1
-github.com/openshift/client-go/machine/clientset/versioned/typed/machine/v1beta1
-github.com/openshift/client-go/machine/informers/externalversions
-github.com/openshift/client-go/machine/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/machine/informers/externalversions/machine
-github.com/openshift/client-go/machine/informers/externalversions/machine/v1
-github.com/openshift/client-go/machine/informers/externalversions/machine/v1beta1
-github.com/openshift/client-go/machine/listers/machine/v1
-github.com/openshift/client-go/machine/listers/machine/v1beta1
-github.com/openshift/client-go/machineconfiguration/applyconfigurations/internal
-github.com/openshift/client-go/machineconfiguration/applyconfigurations/machineconfiguration/v1
-github.com/openshift/client-go/machineconfiguration/applyconfigurations/machineconfiguration/v1alpha1
-github.com/openshift/client-go/machineconfiguration/clientset/versioned
-github.com/openshift/client-go/machineconfiguration/clientset/versioned/scheme
-github.com/openshift/client-go/machineconfiguration/clientset/versioned/typed/machineconfiguration/v1
-github.com/openshift/client-go/machineconfiguration/clientset/versioned/typed/machineconfiguration/v1alpha1
-github.com/openshift/client-go/machineconfiguration/informers/externalversions
-github.com/openshift/client-go/machineconfiguration/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/machineconfiguration/informers/externalversions/machineconfiguration
-github.com/openshift/client-go/machineconfiguration/informers/externalversions/machineconfiguration/v1
-github.com/openshift/client-go/machineconfiguration/informers/externalversions/machineconfiguration/v1alpha1
-github.com/openshift/client-go/machineconfiguration/listers/machineconfiguration/v1
-github.com/openshift/client-go/machineconfiguration/listers/machineconfiguration/v1alpha1
-github.com/openshift/client-go/operator/applyconfigurations/internal
-github.com/openshift/client-go/operator/applyconfigurations/operator/v1
-github.com/openshift/client-go/operator/applyconfigurations/operator/v1alpha1
-github.com/openshift/client-go/operator/clientset/versioned
-github.com/openshift/client-go/operator/clientset/versioned/scheme
-github.com/openshift/client-go/operator/clientset/versioned/typed/operator/v1
-github.com/openshift/client-go/operator/clientset/versioned/typed/operator/v1alpha1
-github.com/openshift/client-go/operator/informers/externalversions
-github.com/openshift/client-go/operator/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/operator/informers/externalversions/operator
-github.com/openshift/client-go/operator/informers/externalversions/operator/v1
-github.com/openshift/client-go/operator/informers/externalversions/operator/v1alpha1
-github.com/openshift/client-go/operator/listers/operator/v1
-github.com/openshift/client-go/operator/listers/operator/v1alpha1
-github.com/openshift/client-go/route/applyconfigurations/internal
-github.com/openshift/client-go/route/applyconfigurations/route/v1
-github.com/openshift/client-go/route/clientset/versioned
-github.com/openshift/client-go/route/clientset/versioned/scheme
-github.com/openshift/client-go/route/clientset/versioned/typed/route/v1
-github.com/openshift/client-go/route/informers/externalversions
-github.com/openshift/client-go/route/informers/externalversions/internalinterfaces
-github.com/openshift/client-go/route/informers/externalversions/route
-github.com/openshift/client-go/route/informers/externalversions/route/v1
-github.com/openshift/client-go/route/listers/route/v1
 # github.com/openshift/controller-runtime-common v0.0.0-20261008111711-8ec0dc844066
 ## explicit; go 1.26.0
 github.com/openshift/controller-runtime-common/pkg/tls
 # github.com/openshift/library-go v0.0.0-20261021093739-9467096e1b0d
 ## explicit; go 1.26.0
-github.com/openshift/library-go/pkg/apiserver/jsonpatch
-github.com/openshift/library-go/pkg/certs
 github.com/openshift/library-go/pkg/config/leaderelection
-github.com/openshift/library-go/pkg/controller/factory
 github.com/openshift/library-go/pkg/crypto
-github.com/openshift/library-go/pkg/operator/certrotation
-github.com/openshift/library-go/pkg/operator/condition
-github.com/openshift/library-go/pkg/operator/configobserver
-github.com/openshift/library-go/pkg/operator/configobserver/featuregates
-github.com/openshift/library-go/pkg/operator/events
-github.com/openshift/library-go/pkg/operator/management
-github.com/openshift/library-go/pkg/operator/resource/resourceapply
-github.com/openshift/library-go/pkg/operator/resource/resourcehelper
-github.com/openshift/library-go/pkg/operator/resource/resourcemerge
-github.com/openshift/library-go/pkg/operator/resource/resourceread
-github.com/openshift/library-go/pkg/operator/resourcesynccontroller
-github.com/openshift/library-go/pkg/operator/v1helpers
-github.com/openshift/library-go/pkg/pki
 # github.com/openshift/local-storage-operator v0.0.0-20240119085755-569393ff42e1
 ## explicit; go 1.20
 github.com/openshift/local-storage-operator/api/v1
@@ -784,15 +552,6 @@ github.com/openshift/lvm-operator/v4/api/v1alpha1
 github.com/openshift/lvm-operator/v4/internal/cluster
 github.com/openshift/lvm-operator/v4/internal/controllers/constants
 github.com/openshift/lvm-operator/v4/internal/controllers/labels
-# github.com/openshift/machine-config-operator v0.0.1-0.20260605162018-a250b82705e3
-## explicit; go 1.25.3
-github.com/openshift/machine-config-operator/internal/clients
-github.com/openshift/machine-config-operator/pkg/apihelpers
-github.com/openshift/machine-config-operator/pkg/controller/build/constants
-github.com/openshift/machine-config-operator/pkg/controller/common
-github.com/openshift/machine-config-operator/pkg/daemon/constants
-github.com/openshift/machine-config-operator/pkg/secrets
-github.com/openshift/machine-config-operator/pkg/version
 # github.com/operator-framework/api v0.47.1
 ## explicit; go 1.26.3
 github.com/operator-framework/api/pkg/lib/release
@@ -848,9 +607,6 @@ github.com/prometheus/procfs/internal/parsers
 # github.com/rh-ecosystem-edge/preinstall-utils v0.0.0-20241120105227-a01c7fe6b461
 ## explicit; go 1.20
 github.com/rh-ecosystem-edge/preinstall-utils/pkg
-# github.com/robfig/cron v1.2.0
-## explicit
-github.com/robfig/cron
 # github.com/samber/lo v1.53.0
 ## explicit; go 1.18
 github.com/samber/lo
@@ -1153,9 +909,6 @@ go.yaml.in/yaml/v2
 # go.yaml.in/yaml/v3 v3.0.5
 ## explicit; go 1.16
 go.yaml.in/yaml/v3
-# go4.org v0.0.0-20200104003542-c7e774b10ea0
-## explicit
-go4.org/errorutil
 # golang.org/x/crypto v0.59.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/argon2
@@ -1397,9 +1150,6 @@ gopkg.in/evanphx/json-patch.v4
 # gopkg.in/inf.v0 v0.9.1
 ## explicit
 gopkg.in/inf.v0
-# gopkg.in/yaml.v2 v2.4.0
-## explicit; go 1.15
-gopkg.in/yaml.v2
 # gopkg.in/yaml.v3 v3.0.1
 ## explicit
 gopkg.in/yaml.v3
@@ -1468,25 +1218,10 @@ k8s.io/api/storagemigration/v1beta1
 ## explicit; go 1.26.0
 k8s.io/apiextensions-apiserver/pkg/apis/apiextensions
 k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1
-k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1
 k8s.io/apiextensions-apiserver/pkg/apiserver/schema
 k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel
 k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel/model
 k8s.io/apiextensions-apiserver/pkg/apiserver/validation
-k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/apiextensions/v1
-k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/apiextensions/v1beta1
-k8s.io/apiextensions-apiserver/pkg/client/applyconfiguration/internal
-k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset
-k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/scheme
-k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/typed/apiextensions/v1
-k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/typed/apiextensions/v1beta1
-k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions
-k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions/apiextensions
-k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions/apiextensions/v1
-k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions/apiextensions/v1beta1
-k8s.io/apiextensions-apiserver/pkg/client/informers/externalversions/internalinterfaces
-k8s.io/apiextensions-apiserver/pkg/client/listers/apiextensions/v1
-k8s.io/apiextensions-apiserver/pkg/client/listers/apiextensions/v1beta1
 k8s.io/apiextensions-apiserver/pkg/features
 # k8s.io/apimachinery v0.37.2
 ## explicit; go 1.26.0
@@ -1961,15 +1696,6 @@ k8s.io/klog/v2/internal/severity
 k8s.io/klog/v2/internal/sloghandler
 k8s.io/klog/v2/internal/verbosity
 k8s.io/klog/v2/textlogger
-# k8s.io/kube-aggregator v0.37.1
-## explicit; go 1.26.0
-k8s.io/kube-aggregator/pkg/apis/apiregistration
-k8s.io/kube-aggregator/pkg/apis/apiregistration/v1
-k8s.io/kube-aggregator/pkg/apis/apiregistration/v1beta1
-k8s.io/kube-aggregator/pkg/client/applyconfiguration/apiregistration/v1
-k8s.io/kube-aggregator/pkg/client/applyconfiguration/internal
-k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset/scheme
-k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset/typed/apiregistration/v1
 # k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad
 ## explicit; go 1.25.0
 k8s.io/kube-openapi/cmd/openapi-gen
@@ -1997,9 +1723,6 @@ k8s.io/kube-openapi/pkg/validation/spec
 k8s.io/kube-openapi/pkg/validation/strfmt
 k8s.io/kube-openapi/pkg/validation/strfmt/bson
 k8s.io/kube-openapi/pkg/validation/validate
-# k8s.io/kubectl v0.37.1
-## explicit; go 1.26.0
-k8s.io/kubectl/pkg/scheme
 # k8s.io/streaming v0.37.2
 ## explicit; go 1.26.0
 k8s.io/streaming/pkg/httpstream
@@ -2092,12 +1815,6 @@ sigs.k8s.io/controller-runtime/pkg/webhook/internal/metrics
 ## explicit; go 1.23
 sigs.k8s.io/json
 sigs.k8s.io/json/internal/golang/encoding/json
-# sigs.k8s.io/kube-storage-version-migrator v0.0.6-0.20230721195810-5c8923c5ff96
-## explicit; go 1.20
-sigs.k8s.io/kube-storage-version-migrator/pkg/apis/migration/v1alpha1
-sigs.k8s.io/kube-storage-version-migrator/pkg/clients/clientset
-sigs.k8s.io/kube-storage-version-migrator/pkg/clients/clientset/scheme
-sigs.k8s.io/kube-storage-version-migrator/pkg/clients/clientset/typed/migration/v1alpha1
 # sigs.k8s.io/randfill v1.0.0
 ## explicit; go 1.18
 sigs.k8s.io/randfill
