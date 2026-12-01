@@ -30,6 +30,17 @@ FROM scratch
 COPY . /
 `
 
+// recertDoneMarker is the RunOnce marker of the recert step. It doubles as
+// the restoration trigger consumed by seedrestoration: while it exists, a
+// previous seed-generation attempt already force-expired the cluster crypto
+// and BackupCertsDir holds the only restore state for it.
+const recertDoneMarker = "recert.done"
+
+// backupCertsStagingSuffix marks the staging directory for a fresh crypto
+// backup; it is a sibling of BackupCertsDir so a completed backup can be
+// moved into place atomically.
+const backupCertsStagingSuffix = ".staging"
+
 // Paths holds filesystem paths used during seed image creation.
 type Paths struct {
 	BackupChecksDir            string
@@ -152,10 +163,12 @@ func (s *SeedCreator) CreateSeedImage() error {
 	s.log.Info("Creating seed image")
 	ctx := context.TODO()
 
-	// Remove any state left over from a previous seed-generation attempt (e.g.
+	// Remove state left over from a previous seed-generation attempt (e.g.
 	// after an external kill or cancellation) so stale RunOnce marker files and
-	// partial backups cannot cause steps of this attempt to be skipped.
-	if err := utils.RemoveListOfFiles(s.log, []string{s.backupDir, s.paths.BackupChecksDir, s.paths.BackupCertsDir}); err != nil {
+	// partial backups cannot cause steps of this attempt to be skipped. The
+	// recert marker and BackupCertsDir are deliberately preserved as restore
+	// state (see clearPreviousAttemptState).
+	if err := s.clearPreviousAttemptState(); err != nil {
 		return fmt.Errorf("failed to clean up state from previous seed generation attempts: %w", err)
 	}
 
@@ -193,15 +206,21 @@ func (s *SeedCreator) CreateSeedImage() error {
 	}
 
 	seedHasKubeadminPassword := false
-	if s.recertSkipValidation {
+	switch {
+	case s.recertSkipValidation:
 		s.log.Info("Skipping seed certificates backing up.")
-	} else {
+	case s.cryptoAlreadyForceExpired():
+		// A previous attempt already force-expired the cluster crypto against
+		// the existing backup in BackupCertsDir. Keep that backup untouched as
+		// restore state: a fresh one would capture the force-expired crypto and
+		// the disposable kubeadmin password hash instead of the originals. The
+		// recert RunOnce step below is skipped by the preserved marker.
+		s.log.Info("Seed cluster certificates already backed up by a previous attempt, keeping existing backup")
+	default:
 		s.log.Info("Backing up seed cluster certificates for recert tool")
-		if err := utils.BackupKubeconfigCrypto(ctx, s.client, s.paths.BackupCertsDir); err != nil {
-			return fmt.Errorf("failed to backing up seed cluster certificates for recert tool: %w", err)
-		}
-		if seedHasKubeadminPassword, err = utils.BackupKubeadminPasswordHash(ctx, s.client, s.paths.BackupCertsDir); err != nil {
-			return fmt.Errorf("failed to backup kubeadmin password hash: %w", err)
+		var err error
+		if seedHasKubeadminPassword, err = s.backupSeedCrypto(ctx); err != nil {
+			return err
 		}
 		s.log.Info("Seed cluster certificates backed up successfully for recert tool")
 	}
@@ -258,6 +277,83 @@ func (s *SeedCreator) CreateSeedImage() error {
 func (s *SeedCreator) copyConfigurationFiles() error {
 
 	return s.handleServices()
+}
+
+// clearPreviousAttemptState removes state left over from a previous
+// seed-generation attempt (e.g. after an external kill or cancellation) so
+// stale RunOnce marker files and partial backups cannot cause steps of this
+// attempt to be skipped.
+//
+// The recert marker and BackupCertsDir are deliberately kept: for a cluster
+// whose crypto a previous attempt already force-expired, they are the only
+// restore state, and seedrestoration relies on them to restore the original
+// crypto if this attempt fails. They are only replaced once this attempt has
+// successfully created a fresh certificate backup.
+func (s *SeedCreator) clearPreviousAttemptState() error {
+	if err := utils.RemoveListOfFiles(s.log, []string{s.backupDir}); err != nil {
+		return fmt.Errorf("failed to remove backup dir from previous attempt: %w", err)
+	}
+
+	entries, err := os.ReadDir(s.paths.BackupChecksDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to read run-once markers dir %s: %w", s.paths.BackupChecksDir, err)
+	}
+
+	var staleMarkers []string
+	for _, entry := range entries {
+		if entry.Name() == recertDoneMarker {
+			continue
+		}
+		staleMarkers = append(staleMarkers, filepath.Join(s.paths.BackupChecksDir, entry.Name()))
+	}
+	if err := utils.RemoveListOfFiles(s.log, staleMarkers); err != nil {
+		return fmt.Errorf("failed to remove stale run-once markers: %w", err)
+	}
+	return nil
+}
+
+// cryptoAlreadyForceExpired reports whether a previous seed-generation
+// attempt already force-expired the cluster crypto: the recert RunOnce
+// marker is only written after force-expiration succeeded, and
+// clearPreviousAttemptState keeps it across attempts because seedrestoration
+// uses it as the trigger to restore the original crypto from BackupCertsDir.
+func (s *SeedCreator) cryptoAlreadyForceExpired() bool {
+	_, err := os.Stat(filepath.Join(s.paths.BackupChecksDir, recertDoneMarker))
+	return err == nil
+}
+
+// backupSeedCrypto creates a fresh backup of the seed cluster crypto and
+// atomically replaces BackupCertsDir with it only once the backup has been
+// fully written, so restore artifacts from a previous attempt are never
+// destroyed by a partial replacement.
+func (s *SeedCreator) backupSeedCrypto(ctx context.Context) (bool, error) {
+	stagingDir := s.paths.BackupCertsDir + backupCertsStagingSuffix
+	if err := os.RemoveAll(stagingDir); err != nil {
+		return false, fmt.Errorf("failed to remove stale crypto backup staging dir %s: %w", stagingDir, err)
+	}
+	// Best-effort cleanup of the staging dir; a no-op once it has been renamed
+	// into BackupCertsDir.
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	if err := utils.BackupKubeconfigCrypto(ctx, s.client, stagingDir); err != nil {
+		return false, fmt.Errorf("failed to backing up seed cluster certificates for recert tool: %w", err)
+	}
+	seedHasKubeadminPassword, err := utils.BackupKubeadminPasswordHash(ctx, s.client, stagingDir)
+	if err != nil {
+		return false, fmt.Errorf("failed to backup kubeadmin password hash: %w", err)
+	}
+
+	if err := os.RemoveAll(s.paths.BackupCertsDir); err != nil {
+		return false, fmt.Errorf("failed to remove previous seed cluster certificates backup: %w", err)
+	}
+	if err := os.Rename(stagingDir, s.paths.BackupCertsDir); err != nil {
+		return false, fmt.Errorf("failed to move seed cluster certificates backup to %s: %w", s.paths.BackupCertsDir, err)
+	}
+
+	return seedHasKubeadminPassword, nil
 }
 
 func (s *SeedCreator) handleServices() error {

@@ -886,7 +886,8 @@ func TestCreateSeedImage(t *testing.T) {
 		setupServiceFixture(env, "foo.service", "unit")
 		env.mockOps.EXPECT().SystemctlAction(gomock.Any(), gomock.Any()).Return("", nil)
 		// A read-only parent blocks dir creation but lets the attempt-state
-		// cleanup (RemoveAll of the not-yet-existing dir) succeed.
+		// cleanup succeed (removing the not-yet-existing backup dir is a no-op
+		// and the missing checks dir is skipped).
 		blocking := filepath.Join(t.TempDir(), "blocking")
 		assert.NoError(t, os.MkdirAll(blocking, 0o555))
 		env.seedCreator.backupDir = filepath.Join(blocking, "backup")
@@ -1001,17 +1002,24 @@ func TestCreateSeedImage(t *testing.T) {
 			o.RecertSkipValidation = false
 		})
 		setupServiceFixture(env, "foo.service", "unit")
-		// A read-only parent blocks the certs dir creation inside
-		// BackupKubeconfigCrypto but lets the attempt-state cleanup (RemoveAll
-		// of the not-yet-existing dir) succeed.
+		// A read-only parent blocks the crypto backup staging dir creation
+		// inside BackupKubeconfigCrypto. Prior crypto-restore artifacts must
+		// survive the failed replacement attempt.
 		blocking := filepath.Join(t.TempDir(), "blocking")
-		assert.NoError(t, os.MkdirAll(blocking, 0o555))
+		assert.NoError(t, os.MkdirAll(blocking, 0o700))
 		env.seedCreator.paths.BackupCertsDir = filepath.Join(blocking, "certs")
+		priorKey := filepath.Join(env.seedCreator.paths.BackupCertsDir, "ingresskey-ingress-operator.key")
+		assert.NoError(t, os.MkdirAll(env.seedCreator.paths.BackupCertsDir, 0o700))
+		assert.NoError(t, os.WriteFile(priorKey, []byte("prior"), 0o600))
+		assert.NoError(t, os.Chmod(blocking, 0o555))
 		expectCreateSeedImageEarlyMocks(env)
 
 		err := env.seedCreator.CreateSeedImage()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to backing up seed cluster certificates")
+		assert.FileExists(t, priorKey)
+		// Restore write permissions so t.TempDir() cleanup can remove the dir.
+		assert.NoError(t, os.Chmod(blocking, 0o700))
 	})
 
 	t.Run("clears stale state from a previous attempt", func(t *testing.T) {
@@ -1020,13 +1028,14 @@ func TestCreateSeedImage(t *testing.T) {
 		})
 		setupServiceFixture(env, "foo.service", "unit")
 
-		// Simulate leftovers from a previous attempt that was killed externally:
-		// stale RunOnce markers, partial backup content, and stale cert backups.
+		// Simulate leftovers from a previous attempt that was killed externally
+		// before reaching the recert step: stale RunOnce markers, partial backup
+		// content, and a stale cert backup. The recert marker is deliberately
+		// not stale state (see the restore-state tests below), so it is absent.
 		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
 		for _, marker := range []string{
 			"create_container_list.done",
 			"gather_cluster_info.done",
-			"recert.done",
 			"backup_var.done",
 		} {
 			assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, marker), []byte{}, 0o644))
@@ -1044,9 +1053,72 @@ func TestCreateSeedImage(t *testing.T) {
 
 		assert.NoError(t, env.seedCreator.CreateSeedImage())
 		assert.NoFileExists(t, staleBackupFile)
+		// The fresh backup replaces the whole stale certs dir and leaves no
+		// staging dir behind.
 		assert.NoFileExists(t, staleCertsFile)
+		assert.NoFileExists(t, env.paths.BackupCertsDir+backupCertsStagingSuffix)
 		assert.FileExists(t, filepath.Join(env.backupDir, common.SeedClusterInfoFileName))
 		assert.FileExists(t, filepath.Join(env.backupDir, common.ContainersListFileName))
+	})
+
+	t.Run("preserves restore state when a retry fails before a fresh backup", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient(), func(o *Options) {
+			o.RecertSkipValidation = false
+		})
+		setupServiceFixture(env, "foo.service", "unit")
+
+		// Simulate the restore state left by a previous attempt that already
+		// force-expired the cluster crypto: the recert marker (the restoration
+		// trigger) plus the backup of the original crypto.
+		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
+		assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, recertDoneMarker), []byte{}, 0o644))
+		originalKey := filepath.Join(env.paths.BackupCertsDir, "ingresskey-ingress-operator.key")
+		assert.NoError(t, os.MkdirAll(env.paths.BackupCertsDir, 0o700))
+		assert.NoError(t, os.WriteFile(originalKey, []byte("original-crypto"), 0o600))
+
+		// Fail the attempt before it can produce a fresh certificate backup.
+		env.mockOps.EXPECT().SystemctlAction(gomock.Any(), gomock.Any()).Return("", nil)
+		env.mockOps.EXPECT().RunBashInHostNamespace("podman", "image", "prune", "-f").Return("", errors.New("prune failed"))
+
+		err := env.seedCreator.CreateSeedImage()
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to run once create_container_list")
+		// The prior restore artifacts must remain available for deferred
+		// restoration of the force-expired cluster.
+		assert.FileExists(t, filepath.Join(env.paths.BackupChecksDir, recertDoneMarker))
+		assert.FileExists(t, originalKey)
+	})
+
+	t.Run("keeps prior crypto backup when a previous attempt already force-expired", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient(), func(o *Options) {
+			o.RecertSkipValidation = false
+		})
+		setupServiceFixture(env, "foo.service", "unit")
+
+		// Prior restore state from the force-expired attempt: the recert marker
+		// and the original crypto backup, including the original kubeadmin
+		// password hash (a fresh backup would capture the disposable hash that
+		// recert installed during force-expiration).
+		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
+		assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, recertDoneMarker), []byte{}, 0o644))
+		originalKey := filepath.Join(env.paths.BackupCertsDir, "ingresskey-ingress-operator.key")
+		originalHash := filepath.Join(env.paths.BackupCertsDir, "kubeadmin-password-hash.txt")
+		assert.NoError(t, os.MkdirAll(env.paths.BackupCertsDir, 0o700))
+		assert.NoError(t, os.WriteFile(originalKey, []byte("original-crypto"), 0o600))
+		assert.NoError(t, os.WriteFile(originalHash, []byte("original-hash"), 0o600))
+
+		// The retry must complete without re-running force-expiration or
+		// overwriting the existing backup: ForceExpireSeedCrypto is not
+		// expected, so calling it fails the test.
+		expectCreateSeedImageMocks(env, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
+		assert.FileExists(t, filepath.Join(env.backupDir, common.SeedClusterInfoFileName))
+		assert.FileExists(t, filepath.Join(env.backupDir, common.ContainersListFileName))
+		assert.FileExists(t, originalKey)
+		content, err := os.ReadFile(originalHash)
+		assert.NoError(t, err)
+		assert.Equal(t, "original-hash", string(content))
 	})
 
 	t.Run("fails when push fails", func(t *testing.T) {
