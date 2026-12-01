@@ -18,13 +18,9 @@ package backuprestore
 
 import (
 	"context"
-	"fmt"
 
 	backupcontentv1 "github.com/openshift-kni/lifecycle-agent/api/backupcontent/v1"
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
-	"github.com/openshift-kni/lifecycle-agent/internal/common"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
 )
 
 // This file is the BackupContent adapter onto the source-independent selection
@@ -58,35 +54,6 @@ func backupContentToSelectionModel(bc *backupcontentv1.BackupContent) SelectionM
 	return m
 }
 
-// resolveBackupContentModels resolves the name-only BackupContent references in
-// LCA's install namespace and maps each resolved CR to a SelectionModel. This is
-// the reference-resolution rule: every name-only spec.backupContent reference must
-// resolve to an existing BackupContent CR in LCA's install namespace.
-// A reference that does not resolve is collected as a terminal finding rather than
-// aborting, so Prep can report every missing reference in one pass; a non-NotFound
-// read error is returned as a transient (retryable) error.
-func (h *BRHandler) resolveBackupContentModels(ctx context.Context, refs []ibuv1.BackupContentRef) ([]SelectionModel, []Finding, error) {
-	namespace := common.OperatorNamespace()
-	models := make([]SelectionModel, 0, len(refs))
-	var findings []Finding
-	for _, ref := range refs {
-		bc := &backupcontentv1.BackupContent{}
-		if err := h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc); err != nil {
-			if k8serrors.IsNotFound(err) {
-				findings = append(findings, terminalFinding(ref.Name, "backupContent",
-					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace)))
-				continue
-			}
-			// Return the findings collected so far alongside the error: a missing
-			// reference already found is a terminal finding the caller must still
-			// report even though this read failed transiently.
-			return models, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, err)
-		}
-		models = append(models, backupContentToSelectionModel(bc))
-	}
-	return models, findings, nil
-}
-
 // ValidateBackupContent validates the configured spec.backupContent during Prep
 // (read-only). It resolves the referenced CRs, runs every shared rule against
 // their selection models in one pass, and splits the result: terminal findings
@@ -99,12 +66,17 @@ func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []i
 	// terminal configuration finding (e.g. a missing reference) must fail Prep
 	// terminally even if a later lookup failed transiently, since requeuing would
 	// never make a known-bad configuration valid.
-	models, bc1Findings, resolveErr := h.resolveBackupContentModels(ctx, backupContent)
+	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, backupContent)
+
+	models := make([]SelectionModel, 0, len(backupContents))
+	for i := range backupContents {
+		models = append(models, backupContentToSelectionModel(&backupContents[i]))
+	}
 
 	ruleFindings, ruleErr := h.ValidateSelectionModels(ctx, models, StagePrep)
 
-	all := make([]Finding, 0, len(bc1Findings)+len(ruleFindings))
-	all = append(all, bc1Findings...)
+	all := make([]Finding, 0, len(refFindings)+len(ruleFindings))
+	all = append(all, refFindings...)
 	all = append(all, ruleFindings...)
 	terminal, warnings := splitFindings(all)
 

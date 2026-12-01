@@ -168,8 +168,10 @@ func TestBackupContentToSpecs(t *testing.T) {
 }
 
 // TestResolveBackupContentRefs verifies that references are resolved by name from
-// LCA's install namespace and that an unresolved reference is a terminal
-// BRFailedValidationError (which makes a hub/spoke namespace mismatch loud).
+// LCA's install namespace and that an unresolved reference is collected as a terminal
+// finding (which makes a hub/spoke namespace mismatch loud). The shared resolver is
+// used by both Prep validation and Upgrade capture, each of which turns the finding
+// into a stage-appropriate outcome.
 func TestResolveBackupContentRefs(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 
@@ -181,27 +183,32 @@ func TestResolveBackupContentRefs(t *testing.T) {
 	h := &BRHandler{Client: c, Log: logr.Discard()}
 
 	t.Run("present reference resolves", func(t *testing.T) {
-		got, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
 		assert.NoError(t, err)
+		assert.Empty(t, findings)
 		assert.Len(t, got, 1)
 		assert.Equal(t, "present", got[0].Name)
 	})
 
-	t.Run("missing reference is a terminal validation error", func(t *testing.T) {
-		_, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "absent"}})
-		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err), "a missing ref must be a terminal validation error, got: %v", err)
-		assert.Contains(t, err.Error(), "absent")
-		assert.Contains(t, err.Error(), "lca-ns")
+	t.Run("missing reference is a terminal finding", func(t *testing.T) {
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "absent"}})
+		assert.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Len(t, findings, 1)
+		assert.Equal(t, SeverityTerminal, findings[0].Severity)
+		assert.Contains(t, findings[0].Cause, "absent")
+		assert.Contains(t, findings[0].Cause, "lca-ns")
 	})
 
-	t.Run("a wrong install namespace makes the reference fail loudly", func(t *testing.T) {
+	t.Run("a wrong install namespace makes the reference a terminal finding", func(t *testing.T) {
 		// The CR exists, but in a different namespace than LCA's install namespace.
 		other := &backupcontentv1.BackupContent{ObjectMeta: metav1.ObjectMeta{Name: "spoke-only", Namespace: "other-ns"}}
 		hh := &BRHandler{Client: newBackupContentTypedClient(t, other), Log: logr.Discard()}
-		_, err := hh.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "spoke-only"}})
-		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err))
+		got, findings, err := hh.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "spoke-only"}})
+		assert.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Len(t, findings, 1)
+		assert.Equal(t, SeverityTerminal, findings[0].Severity)
 	})
 }
 

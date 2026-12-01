@@ -44,14 +44,7 @@ const logicalVolumesStatusResource = "logicalvolumes"
 // the shared write pass (writeCollectedBackups), which produces the identical
 // layoutVersion 1.0.0 on-disk layout as the oadpContent path.
 func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibuv1.BackupContentRef, bt *BackupTracker) (*BackupTracker, error) {
-	backupContents, err := h.resolveBackupContentRefs(ctx, refs)
-	if err != nil {
-		return bt, err
-	}
-	if len(backupContents) == 0 {
-		h.Log.Info("No backup content found, skipping")
-		return bt, nil
-	}
+	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, refs)
 
 	// Re-validate the freshly read BackupContent CRs before capture:
 	// the referenced CRs and the objects they select can change between Prep and
@@ -64,16 +57,28 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 	for i := range backupContents {
 		models = append(models, backupContentToSelectionModel(&backupContents[i]))
 	}
-	// Check findings before the error: every Upgrade finding is terminal, so a
-	// finding collected before a later transient API failure must abort the upgrade
-	// rather than requeue (a known-bad selection will never become valid on retry).
-	findings, err := h.ValidateSelectionModels(ctx, models, StageUpgrade)
+	ruleFindings, ruleErr := h.ValidateSelectionModels(ctx, models, StageUpgrade)
+
+	// Check findings before the errors: every Upgrade finding is terminal, so an
+	// unresolved reference or any rule violation collected before a later transient
+	// API failure must abort the upgrade rather than requeue (a known-bad selection
+	// will never become valid on retry).
+	findings := make([]Finding, 0, len(refFindings)+len(ruleFindings))
+	findings = append(findings, refFindings...)
+	findings = append(findings, ruleFindings...)
 	if len(findings) > 0 {
 		h.Log.Info("BackupContent validation failed at pre-pivot", "findings", findingStrings(findings))
 		return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
 	}
-	if err != nil {
-		return bt, fmt.Errorf("failed to validate backup content: %w", err)
+	if resolveErr != nil {
+		return bt, resolveErr
+	}
+	if ruleErr != nil {
+		return bt, fmt.Errorf("failed to validate backup content: %w", ruleErr)
+	}
+	if len(backupContents) == 0 {
+		h.Log.Info("No backup content found, skipping")
+		return bt, nil
 	}
 
 	// Build a synthetic BackupSpec per BackupContent so capture is ordered by
@@ -134,25 +139,37 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 
 // resolveBackupContentRefs resolves each name-only BackupContent reference in LCA's
 // install namespace (common.OperatorNamespace()), the same way seedImageRef's
-// pullSecretRef is resolved. A reference that does not resolve there is a terminal
-// Upgrade failure (BRFailedValidationError, surfaced through PrePivot's existing
-// IsBRFailedValidationError branch), which is also what makes a hub/spoke namespace
-// mismatch loud.
-func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.BackupContentRef) ([]backupcontentv1.BackupContent, error) {
+// pullSecretRef is resolved. This is the single, shared implementation of the
+// reference-resolution rule used by both Prep validation and Upgrade capture: every
+// name-only spec.backupContent reference must resolve to an existing BackupContent CR
+// in LCA's install namespace.
+//
+// A reference that does not resolve is collected as a terminal finding rather than
+// aborting, so the caller can report every missing reference in one pass; this is also
+// what makes a hub/spoke install-namespace mismatch loud. A non-NotFound read error is
+// returned as a transient (retryable) error alongside the CRs and findings collected so
+// far, since a missing reference already found is terminal even when a later read fails
+// transiently.
+func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.BackupContentRef) ([]backupcontentv1.BackupContent, []Finding, error) {
 	namespace := common.OperatorNamespace()
 	result := make([]backupcontentv1.BackupContent, 0, len(refs))
+	var findings []Finding
 	for _, ref := range refs {
 		bc := &backupcontentv1.BackupContent{}
 		if err := h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc); err != nil {
 			if k8serrors.IsNotFound(err) {
-				return nil, NewBRFailedValidationError("Backup",
-					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace))
+				findings = append(findings, terminalFinding(ref.Name, "backupContent",
+					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace)))
+				continue
 			}
-			return nil, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, err)
+			// Return the findings collected so far alongside the error: a missing
+			// reference already found is a terminal finding the caller must still report
+			// even though this read failed transiently.
+			return result, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, err)
 		}
 		result = append(result, *bc)
 	}
-	return result, nil
+	return result, findings, nil
 }
 
 // backupContentToBackupSpec builds the synthetic BackupSpec used to order capture by
