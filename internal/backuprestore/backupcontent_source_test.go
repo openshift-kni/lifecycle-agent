@@ -25,6 +25,7 @@ import (
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
 	"github.com/openshift-kni/lifecycle-agent/internal/common"
 	"github.com/stretchr/testify/assert"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -247,5 +248,55 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 		_, err := h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "gone"}}, &BackupTracker{})
 		assert.Error(t, err)
 		assert.True(t, IsBRFailedValidationError(err), "a deleted reference is terminal at pre-pivot")
+	})
+}
+
+// TestBackupContentPrePivotTransientFailureIsTerminal verifies that a transient
+// discovery/API failure that persists past the bounded in-process retry is terminal
+// at Upgrade pre-pivot — so PrePivot aborts the upgrade (BRFailedError) rather than
+// requeuing forever and leaving the node stuck in the pre-pivot window — while the
+// same transient failure stays retryable (a plain transient error, not terminal) at
+// Prep.
+func TestBackupContentPrePivotTransientFailureIsTerminal(t *testing.T) {
+	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
+	withFastTransientBackoff(t)
+
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
+		Spec: backupcontentv1.BackupContentSpec{
+			Namespaces:          []string{"app-ns"},
+			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
+		},
+	}
+	// The reference resolves from the typed client, but discovery fails transiently on
+	// every attempt, so ValidateSelectionModels returns a persistent transient error.
+	newHandler := func() *BRHandler {
+		return &BRHandler{
+			Client:        newBackupContentTypedClient(t, bc),
+			DynamicClient: dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(), nsObj("app-ns")),
+			DiscoveryClient: &flakyDiscovery{
+				fakeDiscovery: backupContentDiscovery(),
+				alwaysErr:     k8serrors.NewServiceUnavailable("discovery unavailable"),
+			},
+			Log: logr.Discard(),
+		}
+	}
+
+	t.Run("upgrade pre-pivot: persistent transient failure is terminal", func(t *testing.T) {
+		h := newHandler()
+		_, err := h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}}, &BackupTracker{})
+		assert.Error(t, err)
+		assert.True(t, IsBRFailedError(err),
+			"a persistent transient failure at pre-pivot must be terminal, not a plain-error requeue")
+		assert.False(t, IsBRFailedValidationError(err), "a transient failure is not a validation finding")
+	})
+
+	t.Run("prep: persistent transient failure stays retryable", func(t *testing.T) {
+		h := newHandler()
+		_, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+		assert.Error(t, err)
+		assert.False(t, IsBRFailedError(err), "Prep must requeue on a transient failure, not fail terminally")
+		assert.False(t, IsBRFailedValidationError(err))
+		assert.True(t, IsTransientError(err), "the transient error must be propagated so Prep requeues")
 	})
 }

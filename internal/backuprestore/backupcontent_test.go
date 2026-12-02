@@ -38,6 +38,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func int32Ptr(v int32) *int32 { return &v }
@@ -209,6 +210,59 @@ func TestResolveBackupContentRefs(t *testing.T) {
 		assert.Empty(t, got)
 		assert.Len(t, findings, 1)
 		assert.Equal(t, SeverityTerminal, findings[0].Severity)
+	})
+}
+
+// TestResolveBackupContentRefsRetriesTransient verifies that a transient read of a
+// BackupContent reference is retried with the bounded in-process backoff (matching
+// how capture already retries transient reads) before succeeding, and that a
+// persistent transient read surfaces the underlying transient error (not an opaque
+// timeout) so the caller can classify it.
+func TestResolveBackupContentRefsRetriesTransient(t *testing.T) {
+	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
+	withFastTransientBackoff(t)
+
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "present", Namespace: "lca-ns"},
+	}
+
+	t.Run("a transient read is retried then succeeds", func(t *testing.T) {
+		var gets int
+		c := fake.NewClientBuilder().WithScheme(newBackupContentScheme(t)).WithObjects(bc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					if gets == 1 {
+						return k8serrors.NewServiceUnavailable("apiserver temporarily unavailable")
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		h := &BRHandler{Client: c, Log: logr.Discard()}
+
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
+		assert.NoError(t, err)
+		assert.Empty(t, findings)
+		assert.Len(t, got, 1)
+		assert.Equal(t, 2, gets, "a transient read must be retried once then succeed")
+	})
+
+	t.Run("a persistent transient read surfaces the transient error", func(t *testing.T) {
+		var gets int
+		c := fake.NewClientBuilder().WithScheme(newBackupContentScheme(t)).WithObjects(bc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					return k8serrors.NewServiceUnavailable("apiserver unavailable")
+				},
+			}).Build()
+		h := &BRHandler{Client: c, Log: logr.Discard()}
+
+		_, _, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
+		assert.Error(t, err)
+		assert.Greater(t, gets, 1, "a persistent transient read must be retried before failing")
+		assert.True(t, IsTransientError(err),
+			"the underlying transient error must be preserved so the caller can classify it")
 	})
 }
 

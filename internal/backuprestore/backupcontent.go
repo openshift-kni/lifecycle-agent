@@ -50,9 +50,9 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 	// the referenced CRs and the objects they select can change between Prep and
 	// pre-pivot. Every shared rule is terminal at Upgrade, so any finding aborts
 	// the upgrade with a BRFailedValidationError (no requeue, original stateroot
-	// stays active); a transient discovery/API failure is returned as a plain
-	// error so PrePivot requeues. Capture below stays fail-closed as defence in
-	// depth.
+	// stays active); a transient discovery/API failure that persists past the
+	// bounded in-process retry is terminal here too (see below), so PrePivot does
+	// not requeue forever. Capture below stays fail-closed as defence in depth.
 	models := make([]SelectionModel, 0, len(backupContents))
 	for i := range backupContents {
 		models = append(models, backupContentToSelectionModel(&backupContents[i]))
@@ -70,10 +70,25 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 		h.Log.Info("BackupContent validation failed at pre-pivot", "findings", findingStrings(findings))
 		return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
 	}
+	// resolveErr and ruleErr are transient API/discovery failures that already
+	// survived the bounded in-process retry in resolveBackupContentRefs /
+	// getServerPreferredResources. At Upgrade pre-pivot a persistent transient failure
+	// is terminal: returning a plain error would requeue PrePivot indefinitely and keep
+	// the node stuck in the pre-pivot window, so a persistent transient failure aborts
+	// the upgrade (BRFailedError) instead. A non-transient read error is left as a plain
+	// error so PrePivot requeues, since it may still clear (e.g. RBAC being fixed).
 	if resolveErr != nil {
+		if IsTransientError(resolveErr) {
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("persistent transient failure reading BackupContent references at pre-pivot: %s", resolveErr.Error()))
+		}
 		return bt, resolveErr
 	}
 	if ruleErr != nil {
+		if IsTransientError(ruleErr) {
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("persistent transient failure validating backup content at pre-pivot: %s", ruleErr.Error()))
+		}
 		return bt, fmt.Errorf("failed to validate backup content: %w", ruleErr)
 	}
 	if len(backupContents) == 0 {
@@ -156,8 +171,16 @@ func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.B
 	var findings []Finding
 	for _, ref := range refs {
 		bc := &backupcontentv1.BackupContent{}
-		if err := h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc); err != nil {
-			if k8serrors.IsNotFound(err) {
+		// Read through a bounded in-process retry so a momentarily unavailable API
+		// server does not fail an otherwise valid read, matching how capture already
+		// retries transient reads. NotFound is not transient, so it returns on the
+		// first attempt and is reported as a terminal finding below; a persistent
+		// transient failure surfaces as a transient error the caller classifies.
+		getErr := retryWithBackoff(ctx, func() error {
+			return h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc) //nolint:wrapcheck
+		})
+		if getErr != nil {
+			if k8serrors.IsNotFound(getErr) {
 				findings = append(findings, terminalFinding(ref.Name, "backupContent",
 					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace)))
 				continue
@@ -165,7 +188,7 @@ func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.B
 			// Return the findings collected so far alongside the error: a missing
 			// reference already found is a terminal finding the caller must still report
 			// even though this read failed transiently.
-			return result, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, err)
+			return result, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, getErr)
 		}
 		result = append(result, *bc)
 	}
