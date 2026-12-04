@@ -5,6 +5,7 @@
 //
 //	mockgen -source=execute.go -package=ops -destination=mock_execute.go
 //
+
 // Package ops is a generated GoMock package.
 package ops
 
@@ -18,6 +19,7 @@ import (
 type MockExecute struct {
 	ctrl     *gomock.Controller
 	recorder *MockExecuteMockRecorder
+	isgomock struct{}
 }
 
 // MockExecuteMockRecorder is the mock recorder for MockExecute.

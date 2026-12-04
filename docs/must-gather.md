@@ -40,4 +40,4 @@ Additional Sriov must-gather can be used by appending with
 
 ## Dev  
 
-See [here](../DEVELOPING.md#must-gather)
+See [the developing guide](../DEVELOPING.md#must-gather)

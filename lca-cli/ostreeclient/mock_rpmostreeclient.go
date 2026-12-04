@@ -5,6 +5,7 @@
 //
 //	mockgen -source=rpmostreeclient.go -package=rpmostreeclient -destination=mock_rpmostreeclient.go
 //
+
 // Package rpmostreeclient is a generated GoMock package.
 package rpmostreeclient
 
@@ -18,6 +19,7 @@ import (
 type MockIClient struct {
 	ctrl     *gomock.Controller
 	recorder *MockIClientMockRecorder
+	isgomock struct{}
 }
 
 // MockIClientMockRecorder is the mock recorder for MockIClient.
