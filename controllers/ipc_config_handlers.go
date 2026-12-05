@@ -275,6 +275,18 @@ func (h *IPCConfigTwoPhaseHandler) PrePivot(
 		return requeueWithError(fmt.Errorf("failed to write ip-config post-pivot config: %w", err))
 	}
 
+	if err := h.freeBootSpace(logger); err != nil {
+		controllerutils.SetIPConfigStatusFailed(
+			ipc,
+			fmt.Sprintf("failed to free space on /boot: %s", err.Error()),
+		)
+		if uerr := controllerutils.UpdateIPCStatus(ctx, h.Client, ipc); uerr != nil {
+			return requeueWithError(fmt.Errorf("failed to update ipconfig status: %w", uerr))
+		}
+
+		return requeueWithError(fmt.Errorf("failed to free space on /boot: %w", err))
+	}
+
 	if err := exportIPConfigForUncontrolledRollback(ipc, h.ChrootOps); err != nil {
 		return requeueWithError(fmt.Errorf("failed to export ipconfig for uncontrolled rollback: %w", err))
 	}
@@ -795,6 +807,23 @@ func getRecertImage(ipc *ipcv1.IPConfig) string {
 		return v
 	}
 	return common.DefaultRecertImage
+}
+
+// freeBootSpace removes /boot/ostree directories that belong to no deployed
+// stateroot, so the new stateroot's kernel and initramfs fit on /boot. The Idle
+// handler does the same, but only while a transition to Idle is in progress. An
+// IPConfig CR that is already Idle, for example one carried over in the seed
+// image, skips it.
+func (h *IPCConfigTwoPhaseHandler) freeBootSpace(logger logr.Logger) error {
+	if err := h.ChrootOps.RemountBoot(); err != nil {
+		return fmt.Errorf("failed to remount boot: %w", err)
+	}
+
+	if err := removeOrphanedBootEntries(logger, h.ChrootOps, h.RPMOstreeClient); err != nil {
+		return fmt.Errorf("failed to remove orphaned boot entries: %w", err)
+	}
+
+	return nil
 }
 
 // RunLcaCliIPConfigPrePivot schedules an lca-cli ip-config pre-pivot via systemd-run.
