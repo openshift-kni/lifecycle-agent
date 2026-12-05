@@ -55,17 +55,17 @@ func backupContentToSelectionModel(bc *backupcontentv1.BackupContent) SelectionM
 }
 
 // ValidateBackupContent validates the configured spec.backupContent during Prep
-// (read-only). It resolves the referenced CRs, runs every shared rule against
-// their selection models in one pass, and splits the result: terminal findings
-// become a single aggregated BRFailedValidationError (so Prep fails terminally,
-// no requeue), warning findings are logged to the controller log and returned as
-// strings for the caller, and a transient discovery/API failure is returned as a
-// plain error so Prep requeues instead of failing.
-func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []ibuv1.BackupContentRef) ([]string, error) {
-	// Collect findings from both passes before acting on any transient error: a
-	// terminal configuration finding (e.g. a missing reference) must fail Prep
-	// terminally even if a later lookup failed transiently, since requeuing would
-	// never make a known-bad configuration valid.
+// (read-only). It resolves the referenced CRs and runs the shared two-layer
+// validator (ValidateBackupSelection) against their selection models. Validation is
+// identical to the Upgrade pre-pivot re-validation: every finding is terminal, so any
+// finding becomes a single aggregated BRFailedValidationError (Prep fails terminally,
+// no requeue), and a transient discovery/API failure is returned as a plain error so
+// Prep requeues instead of failing.
+func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []ibuv1.BackupContentRef) error {
+	// Collect findings before acting on any transient error: a terminal configuration
+	// finding (e.g. a missing reference) must fail Prep terminally even if a later
+	// lookup failed transiently, since requeuing would never make a known-bad
+	// configuration valid.
 	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, backupContent)
 
 	models := make([]SelectionModel, 0, len(backupContents))
@@ -73,30 +73,25 @@ func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []i
 		models = append(models, backupContentToSelectionModel(&backupContents[i]))
 	}
 
-	ruleFindings, ruleErr := h.ValidateSelectionModels(ctx, models, StagePrep)
+	valFindings, valErr := h.ValidateBackupSelection(ctx, models)
 
-	all := make([]Finding, 0, len(refFindings)+len(ruleFindings))
-	all = append(all, refFindings...)
-	all = append(all, ruleFindings...)
-	terminal, warnings := splitFindings(all)
-
-	if len(terminal) > 0 {
-		h.Log.Info("BackupContent validation failed", "terminalFindings", findingStrings(terminal))
-		return findingStrings(warnings), NewBRFailedValidationError("Backup", findingsMessage(terminal))
+	findings := make([]Finding, 0, len(refFindings)+len(valFindings))
+	findings = append(findings, refFindings...)
+	findings = append(findings, valFindings...)
+	if len(findings) > 0 {
+		h.Log.Info("BackupContent validation failed", "findings", findingStrings(findings))
+		return NewBRFailedValidationError("Backup", findingsMessage(findings))
 	}
 
 	// No terminal finding is known. If a lookup failed transiently, propagate it so
 	// Prep requeues rather than reporting an incomplete validation as successful.
 	if resolveErr != nil {
-		return nil, resolveErr
+		return resolveErr
 	}
-	if ruleErr != nil {
-		return nil, ruleErr
+	if valErr != nil {
+		return valErr
 	}
 
-	for _, w := range warnings {
-		h.Log.Info("WARNING: BackupContent validation", "finding", w.String())
-	}
-	h.Log.Info("BackupContent validated", "backupContent", backupContent, "warnings", len(warnings))
-	return findingStrings(warnings), nil
+	h.Log.Info("BackupContent validated", "backupContent", backupContent)
+	return nil
 }

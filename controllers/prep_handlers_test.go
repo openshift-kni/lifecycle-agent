@@ -119,7 +119,7 @@ func TestValidateIBUSpecBackupContentTerminal(t *testing.T) {
 
 	mockBR.EXPECT().
 		ValidateBackupContent(gomock.Any(), ibu.Spec.BackupContent).
-		Return(nil, backuprestore.NewBRFailedValidationError("Backup", "widgets not found"))
+		Return(backuprestore.NewBRFailedValidationError("Backup", "widgets not found"))
 
 	err := r.validateIBUSpec(context.Background(), ibu)
 	assert.Error(t, err)
@@ -129,10 +129,9 @@ func TestValidateIBUSpecBackupContentTerminal(t *testing.T) {
 	assert.False(t, errors.As(err, &retryable), "a terminal finding must not be retryable")
 }
 
-// TestValidateIBUSpecBackupContentWarning verifies a warning-only BackupContent
-// result completes Prep without failing and without annotating the IBU (the
-// warnings are reported to the controller log only).
-func TestValidateIBUSpecBackupContentWarning(t *testing.T) {
+// TestValidateIBUSpecBackupContentValid verifies a valid BackupContent completes Prep
+// without failing and without annotating the IBU.
+func TestValidateIBUSpecBackupContentValid(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	mockBR := mock_backuprestore.NewMockBackuperRestorer(ctrl)
@@ -141,12 +140,12 @@ func TestValidateIBUSpecBackupContentWarning(t *testing.T) {
 
 	mockBR.EXPECT().
 		ValidateBackupContent(gomock.Any(), ibu.Spec.BackupContent).
-		Return([]string{`source "bc1" namespaces: declared namespace "missing-ns" does not exist`}, nil)
+		Return(nil)
 
 	err := r.validateIBUSpec(context.Background(), ibu)
 	assert.NoError(t, err)
 	assert.Empty(t, ibu.GetAnnotations(),
-		"BackupContent warnings must not be persisted as an IBU annotation")
+		"a valid BackupContent must not persist any IBU annotation")
 }
 
 // TestValidateIBUSpecBackupContentTransient verifies a transient failure is wrapped
@@ -160,7 +159,7 @@ func TestValidateIBUSpecBackupContentTransient(t *testing.T) {
 
 	mockBR.EXPECT().
 		ValidateBackupContent(gomock.Any(), ibu.Spec.BackupContent).
-		Return(nil, fmt.Errorf("the server could not be reached"))
+		Return(fmt.Errorf("the server could not be reached"))
 
 	err := r.validateIBUSpec(context.Background(), ibu)
 	assert.Error(t, err)

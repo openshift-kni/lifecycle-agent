@@ -457,23 +457,16 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 	}
 
 	// Validate spec.backupContent (read-only) so misconfiguration is caught during
-	// Prep, before the upgrade window. Terminal findings are returned as a
-	// BRFailedValidationError and fail Prep without requeue; a transient
-	// discovery/API failure is wrapped as retryable so Prep requeues instead of
-	// failing; warnings are reported to the controller log only.
+	// Prep, before the upgrade window. Validation is identical and terminal in Prep and
+	// Upgrade pre-pivot: any finding is returned as a BRFailedValidationError and fails
+	// Prep without requeue; a transient discovery/API failure is wrapped as retryable so
+	// Prep requeues instead of failing.
 	if len(ibu.Spec.BackupContent) != 0 {
-		warnings, err := r.BackupRestore.ValidateBackupContent(ctx, ibu.Spec.BackupContent)
-		if err != nil {
+		if err := r.BackupRestore.ValidateBackupContent(ctx, ibu.Spec.BackupContent); err != nil {
 			if backuprestore.IsBRFailedValidationError(err) {
 				return fmt.Errorf("failed to validate backup content: %w", err)
 			}
 			return &retryableValidationError{err: fmt.Errorf("transient error validating backup content: %w", err)}
-		}
-		if len(warnings) != 0 {
-			// Non-terminal findings do not fail Prep. Report them to the controller log
-			// instead of annotating the IBU, so the warnings are visible without
-			// modifying the BackupContent CRs or the IBU object.
-			r.Log.Info("WARNING: backup content validation produced non-terminal findings", "warnings", strings.Join(warnings, "; "))
 		}
 	}
 
@@ -750,8 +743,8 @@ func prepSuccessDoNotRequeue(log logr.Logger, ibu *ibuv1.ImageBasedUpgrade) (ctr
 	}
 
 	// Surface the extramanifest validation warning via its recorded annotation
-	// without failing Prep. BackupContent validation warnings are reported to the
-	// controller log during validation and are not persisted on the IBU.
+	// without failing Prep. BackupContent validation has no warnings: it is terminal
+	// in both stages, so a valid BackupContent reaches here with nothing to report.
 	if _, exists := ibu.GetAnnotations()[extramanifest.ValidationWarningAnnotation]; exists {
 		msg = fmt.Sprintf("%s. Extramanifests validation warning, check the annotation '%s' for details.", msg, extramanifest.ValidationWarningAnnotation)
 	}

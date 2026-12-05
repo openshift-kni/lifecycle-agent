@@ -61,54 +61,74 @@ namespace** (the references carry no namespace), the same way
 is a terminal Upgrade failure before the pivot — which also makes a hub/spoke
 namespace mismatch loud.
 
-LCA validates `spec.backupContent` in two places. During **Prep** the referenced
-CRs are resolved and validated read-only, so most misconfiguration is caught
-before the upgrade window; Prep reports every finding it can determine in a single
-pass rather than one per reconcile. During **Upgrade pre-pivot** the CRs are read
-again and re-validated, because the referenced CRs and the objects they select can
-change after Prep. The same rules run in both stages; only their severity differs
-(see below).
+LCA validates `spec.backupContent` in two places, and the validation is **identical
+and terminal in both**. During **Prep** the referenced CRs are resolved and validated
+so misconfiguration is caught before the upgrade window; Prep reports every finding it
+can determine in a single pass rather than one per reconcile. During **Upgrade
+pre-pivot** the CRs are read again and re-validated with the same implementation,
+because the referenced CRs and the objects they select can change after Prep. Every
+finding is terminal in both stages — there are no Prep-only warnings. The only
+stage-specific behaviour is how a *transient* failure is handled (see below).
 
-### What is validated, and what is rejected
+### Two gated validation layers
 
-The following are **terminal in both Prep and Upgrade** (Prep sets
-`PrepInProgress=False` with reason `Failed`; Upgrade sets `UpgradeInProgress=False`
-with reason `Failed` and leaves the original stateroot active):
+Validation runs in two layers, and **Part 2 runs only when Part 1 produced no
+findings**:
 
-- A `spec.backupContent[].name` that does not resolve to an existing
-  `BackupContent` in LCA's install namespace.
+- **Part 1 — structural spec validation.** A pure structural check over the spec.
+  It uses API discovery to resolve and scope-check kinds, but performs no object
+  `GET`/`LIST`. Every Part 1 violation is terminal.
+- **Part 2 — live backup drill.** The live cluster checks (namespace/object
+  existence and the pooled `LIST` for unnamed selections). Every Part 2 violation is
+  terminal.
+
+A **scope** (namespaced or cluster-scoped) is *configured* if it declares at least one
+include. A scope with zero includes is *unused* and is not an error on its own —
+namespaced-only and cluster-only `BackupContent`s are both valid. An include
+*survives* exclusions unless they remove it: a kind-only exclusion removes the whole
+kind; a named include survives if at least one of its names is not excluded.
+
+**Part 1 (structural) — terminal in both stages:**
+
+- A `spec.backupContent[].name` that does not resolve to an existing `BackupContent`
+  in LCA's install namespace.
 - An included or excluded kind that does not resolve to exactly one API resource:
-  an unknown kind, a bare name that is ambiguous across API groups (the error
-  names the groups and asks for `<resource>.<group>`), or a kind that cannot be
-  confirmed because discovery is incomplete.
+  an unknown kind, a bare name that is ambiguous across API groups (the error names
+  the groups and asks for `<resource>.<group>`), or a kind that cannot be confirmed
+  because discovery is incomplete.
 - A kind listed under the wrong scope: a cluster-scoped kind in
   `namespacedResources`/`excludedNamespacedResources`, or a namespaced kind in
   `clusterScopedResources`/`excludedClusterScopedResources`.
-- A namespaced selection with no namespace to search — an empty `spec.namespaces`
-  list, or an empty namespace entry.
-- A syntactically invalid `spec.labelSelector`. (A valid selector that matches
-  zero objects is **not** an error.)
-- A misspelled, unresolvable, or ambiguous exclusion. An exclusion is never
-  silently dropped.
+- A syntactically invalid `spec.labelSelector`, or an empty namespace/object-name
+  entry.
+- A misspelled, unresolvable, or ambiguous exclusion. An exclusion is never silently
+  dropped.
+- A structural scope mismatch: `namespacedResources` set but `namespaces` empty (and
+  vice versa); an excluded list set while its corresponding included list is empty; a
+  scope whose every declared include is removed by exclusions; or no scope configured
+  at all.
 
-The following are a **Prep warning (Prep still completes)** but **terminal at
-Upgrade pre-pivot** if still true when the backup runs:
+**Part 2 (live drill) — terminal in both stages** (only runs when Part 1 is clean):
 
 - A declared namespace in `spec.namespaces` that does not exist.
-- An explicitly named, non-excluded included object that does not exist in any
-  declared scope.
-- A `BackupContent` whose selection is structurally empty after exclusions (for
-  example every included kind is excluded, or no effective include is configured).
-  A valid selector that happens to match zero live objects is not this case.
+- A surviving, explicitly named included object that does not exist in any declared
+  namespace (namespaced scope) or in cluster scope.
+- A scope with at least one surviving *unnamed* include whose pooled live `LIST`
+  (across the declared namespaces, with the top-level `labelSelector` applied and
+  name-based exclusions removed, deduplicated and summed across the unnamed kinds)
+  matches **zero** objects. The pool is an OR across kinds: any one unnamed kind with
+  at least one live object satisfies it. A `labelSelector` that matches zero objects
+  therefore fails this check (for the `BackupContent` path). A scope with only named
+  includes skips this rule.
 
 A transient discovery or API failure during validation is not treated as a
-configuration error: Prep requeues (it does not fail), and Upgrade pre-pivot
-requeues through the existing retry path.
+configuration error: Prep requeues (it does not fail), and Upgrade pre-pivot treats a
+persistent transient failure as terminal (so it does not requeue forever and leave the
+node stuck in the pre-pivot window).
 
-When neither `spec.backupContent` nor `spec.oadpContent` is configured, Prep
-completes and reports `no application backup configured`. When `spec.backupContent`
-is configured, the `PrepCompleted` message names the validated CRs; validation
-warnings are recorded on the IBU and referenced from that message.
+When neither `spec.backupContent` nor `spec.oadpContent` is configured, Prep completes
+and reports `no application backup configured`. When `spec.backupContent` is
+configured and valid, the `PrepCompleted` message names the validated CRs.
 
 The engine honours the `BackupContent` field semantics as follows:
 

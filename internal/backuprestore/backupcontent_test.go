@@ -196,7 +196,6 @@ func TestResolveBackupContentRefs(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Empty(t, got)
 		assert.Len(t, findings, 1)
-		assert.Equal(t, SeverityTerminal, findings[0].Severity)
 		assert.Contains(t, findings[0].Cause, "absent")
 		assert.Contains(t, findings[0].Cause, "lca-ns")
 	})
@@ -209,7 +208,6 @@ func TestResolveBackupContentRefs(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Empty(t, got)
 		assert.Len(t, findings, 1)
-		assert.Equal(t, SeverityTerminal, findings[0].Severity)
 	})
 }
 

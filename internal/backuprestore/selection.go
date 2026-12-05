@@ -26,13 +26,30 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
-// This file holds the source-independent backup-selection model and the
-// stage-aware validator shared by Prep and Upgrade pre-pivot.
+// This file holds the source-independent backup-selection model and the two-layer
+// validator shared, identically, by Prep and Upgrade pre-pivot.
+//
+// Validation is split into two gated layers so Prep and Upgrade cannot diverge and
+// so every finding is terminal in both stages:
+//
+//   - Part 1 (structural spec validation) is a pure structural check over the spec.
+//     It uses API discovery to resolve and scope-check kinds but performs no object
+//     GET/LIST. Every Part 1 violation is terminal; the only non-terminal outcome is
+//     a transient discovery failure, returned as an error for the caller to classify.
+//   - Part 2 (live backup drill) runs ONLY when Part 1 produced zero findings. It
+//     performs the live cluster checks (namespace/object existence and the unnamed
+//     pooled LIST). Every Part 2 violation is terminal; a non-NotFound GET/LIST error
+//     is returned as a transient error.
 //
 // The validator deliberately never references BackupContentSpec: it operates on
-// SelectionModel so the deprecated spec.oadpContent path (and any future source)
-// can reuse every rule by supplying its own adapter. The BackupContent adapter
-// lives in backupcontent_source.go.
+// SelectionModel so the deprecated spec.oadpContent path (and any future source) can
+// reuse every rule by supplying its own adapter. The BackupContent adapter lives in
+// backupcontent_source.go.
+//
+// Severity is not stage-dependent: both stages treat every finding as terminal. The
+// only stage-specific behaviour is how the caller classifies a returned transient
+// error (Prep requeues; Upgrade pre-pivot treats a persistent transient failure as
+// terminal), which lives in the callers, not here.
 
 // ResourceScope classifies a resource entry's scope. Modelling scope explicitly
 // collapses a source's namespaced/cluster-scoped (and excluded) lists into a
@@ -50,33 +67,6 @@ const (
 // namespacesResource is the core v1 resource name for Namespace objects, used for
 // the declared-namespace existence check and when capturing namespaces.
 const namespacesResource = "namespaces"
-
-// ValidationStage identifies which IBU stage is running the validation. It drives
-// the stage-specific severity of the existence and non-empty-selection rules
-// (missing declared namespaces, missing named objects, and a structurally empty
-// selection are a Prep warning but an Upgrade terminal failure). Every other rule
-// is terminal in both stages.
-type ValidationStage int
-
-const (
-	// StagePrep is the read-only validation run during Prep. Missing selected
-	// namespaces/objects and structurally-empty selections are warnings here.
-	StagePrep ValidationStage = iota
-	// StageUpgrade is the re-validation run from freshly read CRs at pre-pivot.
-	// Every finding is terminal here.
-	StageUpgrade
-)
-
-// Severity classifies a Finding. Terminal findings fail the stage; warnings are
-// reported but let Prep continue.
-type Severity int
-
-const (
-	// SeverityTerminal fails the stage (Prep or Upgrade pre-pivot).
-	SeverityTerminal Severity = iota
-	// SeverityWarning is reported but does not fail Prep.
-	SeverityWarning
-)
 
 // ResourceEntry is one included or excluded resource selector in the
 // source-independent model. Kind may be bare ("configmaps") or group-qualified
@@ -105,14 +95,14 @@ type SelectionModel struct {
 	LabelSelector *metav1.LabelSelector
 }
 
-// Finding is a single validation result. Source/Field/Cause identify the source,
-// the offending field or reference, and the cause (per the error-reporting
-// requirement that every entry be self-describing).
+// Finding is a single terminal validation result. Source/Field/Cause identify the
+// source, the offending field or reference, and the cause (per the error-reporting
+// requirement that every entry be self-describing). Every finding is terminal in
+// both stages, so there is no severity field.
 type Finding struct {
-	Source   string
-	Field    string
-	Cause    string
-	Severity Severity
+	Source string
+	Field  string
+	Cause  string
 }
 
 // String renders a finding for a condition message or log line.
@@ -134,21 +124,9 @@ func (f Finding) String() string {
 	return b.String()
 }
 
-// terminalFinding builds a Terminal finding (fails both stages).
-func terminalFinding(source, field, cause string) Finding {
-	return Finding{Source: source, Field: field, Cause: cause, Severity: SeverityTerminal}
-}
-
-// stageFinding builds a finding whose severity depends on the stage: a Prep
-// warning but an Upgrade terminal failure. Used by the stage-dependent rules:
-// declared-namespace existence, named-object existence, and the non-empty-selection
-// check.
-func stageFinding(stage ValidationStage, source, field, cause string) Finding {
-	sev := SeverityTerminal
-	if stage == StagePrep {
-		sev = SeverityWarning
-	}
-	return Finding{Source: source, Field: field, Cause: cause, Severity: sev}
+// newFinding builds a Finding (every finding is terminal in both stages).
+func newFinding(source, field, cause string) Finding {
+	return Finding{Source: source, Field: field, Cause: cause}
 }
 
 // includedField/excludedField name the source field a scoped entry came from, for
@@ -195,151 +173,183 @@ func resolveEntryGVR(kind string, scope ResourceScope, apiResourceLists []*metav
 	return gvr, nil
 }
 
-// ValidateSelectionModels runs every shared selection rule against the given
-// source-independent models in a single pass, appending a Finding per violation
-// rather than returning on the first. Config errors are returned as Findings (so
-// Prep can report them all and classify severity by stage); a returned error
-// signals a transient discovery/API failure that the caller must treat as
-// retryable (requeue), not as a configuration failure.
-//
-// Reference resolution (every name-only source reference must resolve to an
-// existing CR) is source-specific and handled by the adapter before this runs.
-func (h *BRHandler) ValidateSelectionModels(ctx context.Context, models []SelectionModel, stage ValidationStage) ([]Finding, error) {
-	// Discover the server's preferred API resources once for the whole pass. A
-	// full discovery failure is transient (retryable); a partial failure yields
-	// failedGroups and is handled per-kind by resolveRequiredGVR.
-	apiResourceLists, failedGroups, err := h.getServerPreferredResources(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var findings []Finding
-	for i := range models {
-		modelFindings, transientErr := h.validateModel(ctx, &models[i], stage, apiResourceLists, failedGroups)
-		findings = append(findings, modelFindings...)
-		if transientErr != nil {
-			return findings, transientErr
-		}
-	}
-	return findings, nil
-}
-
-// resolvedInclude is an included entry that resolved to a GVR, carried from the
-// include-resolution pass to the named-object-existence and non-empty-selection
-// checks.
+// resolvedInclude is an included entry that resolved to a GVR during Part 1, carried
+// to the Part 2 live drill (named-object existence and the unnamed pooled LIST) so
+// resolution is never repeated.
 type resolvedInclude struct {
 	entry ResourceEntry
 	gvr   schema.GroupVersionResource
 	gr    string
 }
 
-// validateModel runs the shared rules against a single model, returning its
-// findings and a transient error (if a live GET/LIST failed for a reason other
-// than NotFound). Each rule group is a small helper so the orchestration stays
-// readable.
-func (h *BRHandler) validateModel(ctx context.Context, m *SelectionModel, stage ValidationStage,
-	apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) ([]Finding, error) {
+// resolvedModel carries a model's Part 1 resolution results (per-scope resolved
+// includes and exclusion sets) into the Part 2 live drill.
+type resolvedModel struct {
+	namespacedIncludes []resolvedInclude
+	clusterIncludes    []resolvedInclude
+	namespacedExcluded exclusionSet
+	clusterExcluded    exclusionSet
+}
 
+// ValidateBackupSelection runs the two-layer validation shared by Prep and Upgrade
+// over the given source-independent models. Part 1 (structural spec validation,
+// terminal, no live object reads) gates Part 2 (live backup drill, terminal): Part 2
+// runs only when Part 1 produced zero findings across all models. Every returned
+// finding is terminal in both stages; a returned error is a transient discovery/API
+// failure the caller must classify by stage (requeue at Prep; terminal-if-persistent
+// at Upgrade pre-pivot).
+//
+// Reference resolution (every name-only source reference must resolve to an existing
+// CR) is source-specific and handled by the adapter before this runs.
+func (h *BRHandler) ValidateBackupSelection(ctx context.Context, models []SelectionModel) ([]Finding, error) {
+	// Discover the server's preferred API resources once for the whole validation. A
+	// full discovery failure is transient (retryable); a partial failure yields
+	// failedGroups and is handled per-kind by resolveRequiredGVR. Part 1 returns a
+	// transient error only for this discovery failure.
+	apiResourceLists, failedGroups, err := h.getServerPreferredResources(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Part 1: structural spec validation. Any finding (from any model) gates Part 2.
+	var structural []Finding
+	resolved := make([]resolvedModel, len(models))
+	for i := range models {
+		rm, findings := validateSpecStructure(&models[i], apiResourceLists, failedGroups)
+		resolved[i] = rm
+		structural = append(structural, findings...)
+	}
+	if len(structural) > 0 {
+		return structural, nil
+	}
+
+	// Part 2: live backup drill. Runs only when Part 1 produced zero findings.
+	var live []Finding
+	for i := range models {
+		findings, transientErr := h.backupDrill(ctx, &models[i], resolved[i])
+		live = append(live, findings...)
+		if transientErr != nil {
+			return live, transientErr
+		}
+	}
+	return live, nil
+}
+
+// validateSpecStructure runs Part 1 (structural spec validation) against a single
+// model: label-selector validity, empty namespace/object-name entries, kind
+// resolution and scope (via discovery, no object reads), the symmetric non-empty
+// rules, the surviving-include rules, and the global "at least one scope configured"
+// rule. It returns the model's resolution results (for Part 2) and its findings.
+func validateSpecStructure(m *SelectionModel, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (resolvedModel, []Finding) {
 	var findings []Finding
 
-	findings = append(findings, validateLabelSelector(m)...) // label-selector validity
-	findings = append(findings, validateNamespaceList(m)...) // namespace-list sanity
+	findings = append(findings, validateLabelSelector(m)...)    // label-selector validity
+	findings = append(findings, validateNamespaceEntries(m)...) // no empty namespace entries
+	findings = append(findings, validateIncludedNames(m)...)    // no empty object names
 
-	nsFindings, err := h.validateNamespacesExist(ctx, m, stage) // declared-namespace existence
-	findings = append(findings, nsFindings...)
-	if err != nil {
-		return findings, err
+	// Resolve and scope-check every excluded and included kind, per scope.
+	nsExcl, nsExclFindings := resolveScopedExclusions(m, ScopeNamespaced, apiResourceLists, failedGroups)
+	csExcl, csExclFindings := resolveScopedExclusions(m, ScopeClusterScoped, apiResourceLists, failedGroups)
+	nsInc, nsIncFindings := resolveScopedIncludes(m, ScopeNamespaced, apiResourceLists, failedGroups)
+	csInc, csIncFindings := resolveScopedIncludes(m, ScopeClusterScoped, apiResourceLists, failedGroups)
+	findings = append(findings, nsExclFindings...)
+	findings = append(findings, csExclFindings...)
+	findings = append(findings, nsIncFindings...)
+	findings = append(findings, csIncFindings...)
+
+	rm := resolvedModel{
+		namespacedIncludes: nsInc,
+		clusterIncludes:    csInc,
+		namespacedExcluded: nsExcl,
+		clusterExcluded:    csExcl,
 	}
 
-	excluded, exclFindings := resolveExclusions(m, apiResourceLists, failedGroups) // excluded-kind resolution and scope
-	findings = append(findings, exclFindings...)
+	// The surviving-include rule depends on resolved includes/exclusions, so run it
+	// only when that scope's kinds all resolved cleanly: otherwise a resolution error
+	// would also be reported as a spurious "no surviving include" finding.
+	nsResolveClean := len(nsExclFindings) == 0 && len(nsIncFindings) == 0
+	csResolveClean := len(csExclFindings) == 0 && len(csIncFindings) == 0
+	findings = append(findings, validateStructuralScopeRules(m, rm, nsResolveClean, csResolveClean)...)
 
-	resolved, incFindings := resolveIncludes(m, apiResourceLists, failedGroups) // included-kind resolution and scope
-	findings = append(findings, incFindings...)
-
-	findings = append(findings, checkEmptySelection(m, stage, resolved, excluded)...) // non-empty selection
-
-	namedFindings, err := h.validateNamedObjects(ctx, m, stage, resolved, excluded) // named-object existence
-	findings = append(findings, namedFindings...)
-	if err != nil {
-		return findings, err
-	}
-
-	return findings, nil
+	return rm, findings
 }
 
 // validateLabelSelector enforces label-selector validity: the labelSelector must be
-// syntactically valid. It applies only to unnamed includes; a valid selector that
-// matches zero objects is never a finding.
+// syntactically valid. It applies only to unnamed includes.
 func validateLabelSelector(m *SelectionModel) []Finding {
 	if m.LabelSelector == nil {
 		return nil
 	}
 	if _, err := metav1.LabelSelectorAsSelector(m.LabelSelector); err != nil {
-		return []Finding{terminalFinding(m.SourceName, "labelSelector",
+		return []Finding{newFinding(m.SourceName, "labelSelector",
 			fmt.Sprintf("invalid label selector: %s", err.Error()))}
 	}
 	return nil
 }
 
-// validateNamespaceList enforces namespace-list sanity: a namespaced selection needs
-// at least one namespace to search, and an empty namespace entry is never valid.
-func validateNamespaceList(m *SelectionModel) []Finding {
+// validateNamespaceEntries rejects an empty namespace entry, which is never valid.
+func validateNamespaceEntries(m *SelectionModel) []Finding {
 	var findings []Finding
 	for _, ns := range m.Namespaces {
 		if ns == "" {
-			findings = append(findings, terminalFinding(m.SourceName, namespacesResource,
+			findings = append(findings, newFinding(m.SourceName, namespacesResource,
 				"contains an empty namespace entry"))
 		}
-	}
-	hasNamespacedInclude := false
-	for _, e := range m.Included {
-		if e.Scope == ScopeNamespaced {
-			hasNamespacedInclude = true
-			break
-		}
-	}
-	if hasNamespacedInclude && len(m.Namespaces) == 0 {
-		findings = append(findings, terminalFinding(m.SourceName, namespacesResource,
-			"a namespaced selection requires at least one namespace, but namespaces is empty"))
 	}
 	return findings
 }
 
-// validateNamespacesExist enforces declared-namespace existence: every declared
-// namespace must exist. Missing is a Prep warning and an Upgrade terminal failure;
-// a non-NotFound error is transient (retryable).
-func (h *BRHandler) validateNamespacesExist(ctx context.Context, m *SelectionModel, stage ValidationStage) ([]Finding, error) {
+// validateIncludedNames rejects an empty object name in an included entry. An empty
+// name is a configuration error: the dynamic client rejects it locally ("name is
+// required"), which is not a NotFound and would otherwise be misclassified as a
+// transient failure and retried forever, so it is caught structurally in Part 1.
+func validateIncludedNames(m *SelectionModel) []Finding {
 	var findings []Finding
-	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: namespacesResource}
-	for _, ns := range m.Namespaces {
-		if ns == "" {
-			continue // already reported by the namespace-list sanity check
-		}
-		if _, err := h.getResourceWithRetry(ctx, h.DynamicClient.Resource(nsGVR), ns); err != nil {
-			if k8serrors.IsNotFound(err) {
-				findings = append(findings, stageFinding(stage, m.SourceName, namespacesResource,
-					fmt.Sprintf("declared namespace %q does not exist", ns)))
-				continue
+	for _, e := range m.Included {
+		for _, name := range e.Names {
+			if name == "" {
+				findings = append(findings, newFinding(m.SourceName, includedField(e.Scope),
+					fmt.Sprintf("%s contains an empty object name", e.Kind)))
 			}
-			return findings, fmt.Errorf("failed to check namespace %q for source %q: %w", ns, m.SourceName, err)
 		}
 	}
-	return findings, nil
+	return findings
 }
 
-// resolveExclusions enforces excluded-kind resolution and scope: resolve the
-// excluded kinds (and their scope) and build the exclusion set from the ones that
-// resolve. An unresolvable, ambiguous, or wrongly-scoped exclusion is terminal and
-// must not be silently skipped (fail closed so an intended exclusion is never
-// silently dropped).
-func resolveExclusions(m *SelectionModel, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (exclusionSet, []Finding) {
+// resolveScopedIncludes resolves every included kind declared under the given scope
+// and confirms its scope, returning the resolved entries (for Part 2) and the
+// findings for the ones that fail to resolve.
+func resolveScopedIncludes(m *SelectionModel, scope ResourceScope, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) ([]resolvedInclude, []Finding) {
+	var resolved []resolvedInclude
+	var findings []Finding
+	for _, e := range m.Included {
+		if e.Scope != scope {
+			continue
+		}
+		gvr, err := resolveEntryGVR(e.Kind, e.Scope, apiResourceLists, failedGroups)
+		if err != nil {
+			findings = append(findings, newFinding(m.SourceName, includedField(e.Scope), err.Error()))
+			continue
+		}
+		resolved = append(resolved, resolvedInclude{entry: e, gvr: gvr, gr: gvr.GroupResource().String()})
+	}
+	return resolved, findings
+}
+
+// resolveScopedExclusions resolves the excluded kinds declared under the given scope
+// (and their scope) and builds the exclusion set from the ones that resolve. An
+// unresolvable, ambiguous, or wrongly-scoped exclusion is terminal and must not be
+// silently skipped (fail closed so an intended exclusion is never silently dropped).
+func resolveScopedExclusions(m *SelectionModel, scope ResourceScope, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (exclusionSet, []Finding) {
 	var findings []Finding
 	excluded := exclusionSet{kinds: map[string]bool{}, names: map[string]map[string]bool{}}
 	for _, e := range m.Excluded {
+		if e.Scope != scope {
+			continue
+		}
 		gvr, err := resolveEntryGVR(e.Kind, e.Scope, apiResourceLists, failedGroups)
 		if err != nil {
-			findings = append(findings, terminalFinding(m.SourceName, excludedField(e.Scope),
+			findings = append(findings, newFinding(m.SourceName, excludedField(e.Scope),
 				fmt.Sprintf("cannot apply exclusion for %q: %s", e.Kind, err.Error())))
 			continue
 		}
@@ -358,75 +368,208 @@ func resolveExclusions(m *SelectionModel, apiResourceLists []*metav1.APIResource
 	return excluded, findings
 }
 
-// resolveIncludes enforces included-kind resolution and scope: resolve every
-// included kind and confirm its scope, returning the resolved entries (for the
-// named-object-existence and non-empty-selection checks) and the findings for the
-// ones that fail to resolve.
-func resolveIncludes(m *SelectionModel, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) ([]resolvedInclude, []Finding) {
-	var resolved []resolvedInclude
-	var findings []Finding
+// scopeCounts returns the number of declared included and excluded entries for a
+// scope, used by the structural non-empty rules (which depend only on what is
+// declared, not on what resolves).
+func scopeCounts(m *SelectionModel, scope ResourceScope) (includes, excludes int) {
 	for _, e := range m.Included {
-		gvr, err := resolveEntryGVR(e.Kind, e.Scope, apiResourceLists, failedGroups)
-		if err != nil {
-			findings = append(findings, terminalFinding(m.SourceName, includedField(e.Scope), err.Error()))
-			continue
+		if e.Scope == scope {
+			includes++
 		}
-		resolved = append(resolved, resolvedInclude{entry: e, gvr: gvr, gr: gvr.GroupResource().String()})
 	}
-	return resolved, findings
+	for _, e := range m.Excluded {
+		if e.Scope == scope {
+			excludes++
+		}
+	}
+	return includes, excludes
 }
 
-// checkEmptySelection enforces the non-empty-selection rule: the selection must not
-// be structurally empty after exclusions (every included kind excluded, or no
-// effective include configured). A valid selector that matches zero live objects is
-// NOT a finding here, so this is a purely structural check.
-func checkEmptySelection(m *SelectionModel, stage ValidationStage, resolved []resolvedInclude, excluded exclusionSet) []Finding {
-	for _, r := range resolved {
-		if excluded.excludesKind(r.gr) {
-			continue
+// validateStructuralScopeRules enforces the Part 1 structural scope rules:
+//
+//	Namespaced scope:
+//	  - namespacedResources non-empty          => namespaces non-empty
+//	  - namespaces non-empty                    => namespacedResources non-empty
+//	  - excludedNamespacedResources non-empty   => namespacedResources non-empty
+//	  - a namespaced scope that declares >=1 include must keep >=1 surviving include
+//	Cluster-scoped scope:
+//	  - excludedClusterScopedResources non-empty => clusterScopedResources non-empty
+//	  - a cluster scope that declares >=1 include must keep >=1 surviving include
+//	Global:
+//	  - at least one scope must be configured (>=1 declared include)
+//
+// A scope with zero declared includes is "unused" and is not an error on its own
+// (namespaced-only and cluster-only selections are valid); the global rule only
+// fails when BOTH scopes are unused.
+func validateStructuralScopeRules(m *SelectionModel, rm resolvedModel, nsResolveClean, csResolveClean bool) []Finding {
+	var findings []Finding
+	nsInc, nsExcl := scopeCounts(m, ScopeNamespaced)
+	csInc, csExcl := scopeCounts(m, ScopeClusterScoped)
+	nsCount := len(m.Namespaces)
+
+	// Namespaced scope symmetry.
+	if nsInc > 0 && nsCount == 0 {
+		findings = append(findings, newFinding(m.SourceName, "namespacedResources",
+			"namespacedResources declares an include but namespaces is empty"))
+	}
+	if nsCount > 0 && nsInc == 0 {
+		findings = append(findings, newFinding(m.SourceName, "namespaces",
+			"namespaces is set but namespacedResources declares no include"))
+	}
+	if nsExcl > 0 && nsInc == 0 {
+		findings = append(findings, newFinding(m.SourceName, "excludedNamespacedResources",
+			"excludedNamespacedResources is set but namespacedResources declares no include"))
+	}
+
+	// Cluster-scoped scope symmetry.
+	if csExcl > 0 && csInc == 0 {
+		findings = append(findings, newFinding(m.SourceName, "excludedClusterScopedResources",
+			"excludedClusterScopedResources is set but clusterScopedResources declares no include"))
+	}
+
+	// Global: at least one scope must be configured.
+	if nsInc == 0 && csInc == 0 {
+		findings = append(findings, newFinding(m.SourceName, "",
+			"no resource selection configured: at least one of namespacedResources or clusterScopedResources must declare an include"))
+	}
+
+	// Surviving-include rule per scope (only when that scope resolved cleanly).
+	if nsInc > 0 && nsResolveClean && !hasSurvivingInclude(rm.namespacedIncludes, rm.namespacedExcluded) {
+		findings = append(findings, newFinding(m.SourceName, "namespacedResources",
+			"every namespaced include is removed by exclusions: no surviving include remains"))
+	}
+	if csInc > 0 && csResolveClean && !hasSurvivingInclude(rm.clusterIncludes, rm.clusterExcluded) {
+		findings = append(findings, newFinding(m.SourceName, "clusterScopedResources",
+			"every cluster-scoped include is removed by exclusions: no surviving include remains"))
+	}
+
+	return findings
+}
+
+// hasSurvivingInclude reports whether at least one resolved include survives the
+// exclusions.
+func hasSurvivingInclude(includes []resolvedInclude, excluded exclusionSet) bool {
+	for i := range includes {
+		if includeSurvives(includes[i], excluded) {
+			return true
 		}
-		if len(r.entry.Names) == 0 {
-			return nil // an unnamed, non-excluded include is a non-empty selection
+	}
+	return false
+}
+
+// includeSurvives reports whether an include survives the exclusions: a kind-only
+// exclusion removes the whole kind; a named include survives if at least one of its
+// names is not excluded; an unnamed include survives unless its whole kind is
+// excluded.
+func includeSurvives(r resolvedInclude, excluded exclusionSet) bool {
+	if excluded.excludesKind(r.gr) {
+		return false
+	}
+	if len(r.entry.Names) == 0 {
+		return true
+	}
+	for _, name := range r.entry.Names {
+		if !excluded.excludesName(r.gr, name) {
+			return true
 		}
-		for _, name := range r.entry.Names {
-			if !excluded.excludesName(r.gr, name) {
-				return nil
+	}
+	return false
+}
+
+// backupDrill runs Part 2 (live backup drill) against a single model, using the
+// Part 1 resolution results. It returns the model's terminal findings and a
+// transient error (if a live GET/LIST failed for a reason other than NotFound).
+// Each scope is evaluated independently.
+func (h *BRHandler) backupDrill(ctx context.Context, m *SelectionModel, rm resolvedModel) ([]Finding, error) {
+	var findings []Finding
+
+	// Namespaced scope: declared namespaces must exist; subsequent checks search only
+	// the namespaces that do exist (a missing namespace is already a finding).
+	nsFindings, existing, err := h.drillNamespacesExist(ctx, m)
+	findings = append(findings, nsFindings...)
+	if err != nil {
+		return findings, err
+	}
+	scopeFindings, err := h.drillScope(ctx, m, ScopeNamespaced, rm.namespacedIncludes, rm.namespacedExcluded, existing)
+	findings = append(findings, scopeFindings...)
+	if err != nil {
+		return findings, err
+	}
+
+	// Cluster scope: the single cluster scope (the empty namespace).
+	scopeFindings, err = h.drillScope(ctx, m, ScopeClusterScoped, rm.clusterIncludes, rm.clusterExcluded, []string{""})
+	findings = append(findings, scopeFindings...)
+	if err != nil {
+		return findings, err
+	}
+
+	return findings, nil
+}
+
+// drillNamespacesExist checks that every declared namespace exists (live GET),
+// returning a terminal finding per missing namespace and the subset that exists (to
+// search in the named/pool checks). A non-NotFound error is transient.
+func (h *BRHandler) drillNamespacesExist(ctx context.Context, m *SelectionModel) ([]Finding, []string, error) {
+	var findings []Finding
+	var existing []string
+	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: namespacesResource}
+	for _, ns := range nonEmptyNamespaces(m.Namespaces) {
+		if _, err := h.getResourceWithRetry(ctx, h.DynamicClient.Resource(nsGVR), ns); err != nil {
+			if k8serrors.IsNotFound(err) {
+				findings = append(findings, newFinding(m.SourceName, namespacesResource,
+					fmt.Sprintf("declared namespace %q does not exist", ns)))
+				continue
 			}
+			return findings, existing, fmt.Errorf("failed to check namespace %q for source %q: %w", ns, m.SourceName, err)
 		}
+		existing = append(existing, ns)
 	}
-	return []Finding{stageFinding(stage, m.SourceName, "",
-		"selection is structurally empty: no included resource remains after exclusions")}
+	return findings, existing, nil
 }
 
-// validateNamedObjects enforces named-object existence: every explicitly included,
-// non-excluded object name must exist in at least one declared scope (a declared
-// namespace, or cluster scope for a cluster-scoped resource). Missing is a Prep
-// warning and an Upgrade terminal failure; a non-NotFound error is transient.
-func (h *BRHandler) validateNamedObjects(ctx context.Context, m *SelectionModel, stage ValidationStage,
-	resolved []resolvedInclude, excluded exclusionSet) ([]Finding, error) {
+// drillScope runs the Part 2 live checks for one scope: every surviving named include
+// must exist in at least one of the given scopes, and (if the scope has at least one
+// surviving unnamed include) the pooled live LIST must match at least one object.
+// scopes is the set of existing namespaces for the namespaced scope, or {""} for the
+// cluster scope.
+func (h *BRHandler) drillScope(ctx context.Context, m *SelectionModel, scope ResourceScope,
+	includes []resolvedInclude, excluded exclusionSet, scopes []string) ([]Finding, error) {
 
 	var findings []Finding
-	for _, r := range resolved {
+
+	namedFindings, err := h.drillNamedIncludes(ctx, m, includes, excluded, scopes)
+	findings = append(findings, namedFindings...)
+	if err != nil {
+		return findings, err
+	}
+
+	poolFindings, err := h.drillUnnamedPool(ctx, m, scope, includes, excluded, scopes)
+	findings = append(findings, poolFindings...)
+	if err != nil {
+		return findings, err
+	}
+
+	return findings, nil
+}
+
+// drillNamedIncludes checks that every surviving named include (kind+name) exists in
+// at least one of the given scopes. Excluded names (and names whose whole kind is
+// excluded) are skipped; named entries are checked independently of the unnamed pool.
+// A non-NotFound error is transient.
+func (h *BRHandler) drillNamedIncludes(ctx context.Context, m *SelectionModel,
+	includes []resolvedInclude, excluded exclusionSet, scopes []string) ([]Finding, error) {
+
+	var findings []Finding
+	if len(scopes) == 0 {
+		// No scope to search (every declared namespace is missing); the missing
+		// namespaces are already reported.
+		return nil, nil
+	}
+	for _, r := range includes {
 		if len(r.entry.Names) == 0 || excluded.excludesKind(r.gr) {
 			continue
 		}
-		scopes := []string{""}
-		if r.entry.Scope == ScopeNamespaced {
-			scopes = nonEmptyNamespaces(m.Namespaces)
-			if len(scopes) == 0 {
-				continue // no namespace to search: already reported by the namespace-list sanity check
-			}
-		}
 		for _, name := range r.entry.Names {
-			if name == "" {
-				// An empty object name is a configuration error: the dynamic client
-				// rejects it locally ("name is required"), which is not a NotFound and
-				// would otherwise be misclassified as a transient API failure and
-				// retried forever. Report it terminally instead.
-				findings = append(findings, terminalFinding(m.SourceName, includedField(r.entry.Scope),
-					fmt.Sprintf("%s contains an empty object name", r.entry.Kind)))
-				continue
-			}
 			if excluded.excludesName(r.gr, name) {
 				continue
 			}
@@ -435,12 +578,80 @@ func (h *BRHandler) validateNamedObjects(ctx context.Context, m *SelectionModel,
 				return findings, fmt.Errorf("failed to check %s %q for source %q: %w", r.entry.Kind, name, m.SourceName, err)
 			}
 			if !found {
-				findings = append(findings, stageFinding(stage, m.SourceName, includedField(r.entry.Scope),
+				findings = append(findings, newFinding(m.SourceName, includedField(r.entry.Scope),
 					fmt.Sprintf("named %s %q does not exist in any declared scope", r.entry.Kind, name)))
 			}
 		}
 	}
 	return findings, nil
+}
+
+// drillUnnamedPool enforces the unnamed-pool rule for one scope: if the scope has at
+// least one surviving unnamed include, LIST every such kind across the scopes, apply
+// the top-level labelSelector, drop name-based exclusions, deduplicate, and sum the
+// live objects across all those kinds. The pool must contain at least one object;
+// zero (including when the labelSelector matches nothing) is terminal. The count is an
+// OR across kinds: any one unnamed kind with a matching object satisfies the pool. A
+// scope with only named includes skips this rule. A non-NotFound error is transient.
+func (h *BRHandler) drillUnnamedPool(ctx context.Context, m *SelectionModel, scope ResourceScope,
+	includes []resolvedInclude, excluded exclusionSet, scopes []string) ([]Finding, error) {
+
+	// Collect the surviving unnamed kinds, deduplicated by GroupResource.
+	seen := map[string]bool{}
+	var kinds []resolvedInclude
+	for _, r := range includes {
+		if len(r.entry.Names) != 0 || excluded.excludesKind(r.gr) {
+			continue
+		}
+		if seen[r.gr] {
+			continue
+		}
+		seen[r.gr] = true
+		kinds = append(kinds, r)
+	}
+	if len(kinds) == 0 {
+		return nil, nil // scope has only named includes (or none): the pool rule does not apply
+	}
+	if len(scopes) == 0 {
+		// Namespaced scope with every declared namespace missing: the missing
+		// namespaces are already reported, so do not also report an empty pool.
+		return nil, nil
+	}
+
+	selectorString, err := labelSelectorString(m.LabelSelector)
+	if err != nil {
+		// The selector was already validated structurally in Part 1, so this is
+		// defensive; treat it as a transient error rather than a silent zero pool.
+		return nil, fmt.Errorf("failed to render label selector for source %q: %w", m.SourceName, err)
+	}
+
+	deduped := map[string]bool{}
+	count := 0
+	for _, k := range kinds {
+		for _, sc := range scopes {
+			list, err := h.listResourcesWithRetry(ctx, h.resourceInterface(k.gvr, sc), metav1.ListOptions{LabelSelector: selectorString})
+			if err != nil {
+				return nil, fmt.Errorf("failed to list %s for source %q: %w", k.entry.Kind, m.SourceName, err)
+			}
+			for i := range list.Items {
+				item := &list.Items[i]
+				if excluded.excludesName(k.gr, item.GetName()) {
+					continue
+				}
+				key := k.gr + "/" + item.GetNamespace() + "/" + item.GetName()
+				if deduped[key] {
+					continue
+				}
+				deduped[key] = true
+				count++
+			}
+		}
+	}
+	if count == 0 {
+		return []Finding{newFinding(m.SourceName, includedField(scope),
+			"unnamed selection matches no live objects after exclusions and labelSelector")}, nil
+	}
+	return nil, nil
 }
 
 // namedObjectExists reports whether a named object exists in any of the given
@@ -460,7 +671,7 @@ func (h *BRHandler) namedObjectExists(ctx context.Context, gvr schema.GroupVersi
 }
 
 // nonEmptyNamespaces returns the namespaces with empty entries dropped (empty
-// entries are reported separately by the namespace-list sanity check).
+// entries are reported separately by the namespace-entry structural check).
 func nonEmptyNamespaces(namespaces []string) []string {
 	out := make([]string, 0, len(namespaces))
 	for _, ns := range namespaces {
@@ -469,19 +680,6 @@ func nonEmptyNamespaces(namespaces []string) []string {
 		}
 	}
 	return out
-}
-
-// splitFindings partitions findings into terminal and warning sets, preserving
-// order within each.
-func splitFindings(findings []Finding) (terminal, warnings []Finding) {
-	for _, f := range findings {
-		if f.Severity == SeverityTerminal {
-			terminal = append(terminal, f)
-		} else {
-			warnings = append(warnings, f)
-		}
-	}
-	return terminal, warnings
 }
 
 // findingStrings renders findings to their string form.

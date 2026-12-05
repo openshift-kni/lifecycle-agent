@@ -5,7 +5,6 @@
 //
 //	mockgen -source ../common.go -destination mock_backuprestore.go -write_generate_directive
 //
-
 // Package mock_backuprestore is a generated GoMock package.
 package mock_backuprestore
 
@@ -24,7 +23,6 @@ import (
 type MockBackuperRestorer struct {
 	ctrl     *gomock.Controller
 	recorder *MockBackuperRestorerMockRecorder
-	isgomock struct{}
 }
 
 // MockBackuperRestorerMockRecorder is the mock recorder for MockBackuperRestorer.
@@ -145,12 +143,11 @@ func (mr *MockBackuperRestorerMockRecorder) ValidateBackupConfigmaps(ctx, conten
 }
 
 // ValidateBackupContent mocks base method.
-func (m *MockBackuperRestorer) ValidateBackupContent(ctx context.Context, backupContent []v1.BackupContentRef) ([]string, error) {
+func (m *MockBackuperRestorer) ValidateBackupContent(ctx context.Context, backupContent []v1.BackupContentRef) error {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidateBackupContent", ctx, backupContent)
-	ret0, _ := ret[0].([]string)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // ValidateBackupContent indicates an expected call of ValidateBackupContent.

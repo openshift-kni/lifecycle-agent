@@ -96,9 +96,8 @@ func TestValidateBackupContentDanglingReferences(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 	h := newBackupContentValidationHandler(t, nil)
 
-	warnings, err := h.ValidateBackupContent(context.Background(),
+	err := h.ValidateBackupContent(context.Background(),
 		[]ibuv1.BackupContentRef{{Name: "absent-a"}, {Name: "absent-b"}})
-	assert.Empty(t, warnings)
 	assert.Error(t, err)
 	assert.True(t, IsBRFailedValidationError(err), "a missing reference is terminal in Prep")
 	// One-pass: both missing references are reported.
@@ -117,31 +116,32 @@ func TestValidateBackupContentTerminalRule(t *testing.T) {
 	}
 	h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc}, nsObj("app-ns"))
 
-	// A terminal finding fails Prep via the returned error; any incidental warnings
-	// are irrelevant because the caller fails on err first.
-	_, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+	// A terminal finding fails Prep via the returned error.
+	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 	assert.Error(t, err)
 	assert.True(t, IsBRFailedValidationError(err))
 	assert.Contains(t, err.Error(), "widgets")
 }
 
-func TestValidateBackupContentWarningOnly(t *testing.T) {
+// TestValidateBackupContentMissingNamespaceIsTerminal verifies that a live finding
+// (a missing selected namespace) is terminal at Prep now that validation is identical
+// and terminal in both stages — there are no Prep-only warnings.
+func TestValidateBackupContentMissingNamespaceIsTerminal(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 	bc := &backupcontentv1.BackupContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
 		Spec: backupcontentv1.BackupContentSpec{
-			Namespaces:          []string{"missing-ns"}, // missing namespace -> Prep warning
+			Namespaces:          []string{"missing-ns"}, // missing namespace -> terminal in both stages
 			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
 		},
 	}
 	// missing-ns is absent from the dynamic client.
 	h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc})
 
-	warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
-	assert.NoError(t, err, "a warning-only config must not fail Prep")
-	if assert.Len(t, warnings, 1) {
-		assert.Contains(t, warnings[0], "missing-ns")
-	}
+	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+	assert.Error(t, err, "a missing namespace is terminal at Prep")
+	assert.True(t, IsBRFailedValidationError(err))
+	assert.Contains(t, err.Error(), "missing-ns")
 }
 
 func TestValidateBackupContentTransientDiscovery(t *testing.T) {
@@ -158,8 +158,7 @@ func TestValidateBackupContentTransientDiscovery(t *testing.T) {
 	dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme())
 	h := &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: &fullFailDiscovery{}, Log: logr.Discard()}
 
-	warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
-	assert.Empty(t, warnings)
+	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 	assert.Error(t, err)
 	assert.False(t, IsBRFailedValidationError(err), "a transient discovery failure must not be terminal")
 }
@@ -184,7 +183,7 @@ func TestValidateBackupContentTerminalFindingSurvivesTransientError(t *testing.T
 	h := &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: &fullFailDiscovery{}, Log: logr.Discard()}
 
 	// "absent" is a missing reference (terminal finding); "present" resolves.
-	_, err := h.ValidateBackupContent(context.Background(),
+	err := h.ValidateBackupContent(context.Background(),
 		[]ibuv1.BackupContentRef{{Name: "present"}, {Name: "absent"}})
 	assert.Error(t, err)
 	assert.True(t, IsBRFailedValidationError(err),
@@ -192,15 +191,16 @@ func TestValidateBackupContentTerminalFindingSurvivesTransientError(t *testing.T
 	assert.Contains(t, err.Error(), "absent")
 }
 
-// TestBackupContentIntroducedAfterPrep covers the same invalid BackupContent both
-// when it is present during Prep (a warning, Prep continues) and when the same
-// invalidity is introduced after a successful Prep and caught at Upgrade pre-pivot
-// (terminal). It also asserts the pre-pivot failure is a BRFailedValidationError,
-// so it takes the terminal (no plain-error requeue) path.
+// TestBackupContentIntroducedAfterPrep covers invalid BackupContent configurations.
+// Because validation is now identical and terminal in both stages, a configuration
+// that is invalid is terminal at BOTH Prep and Upgrade pre-pivot (no Prep-only
+// warnings); the live findings below assert that identical terminal behavior. It also
+// asserts the pre-pivot failure is a BRFailedValidationError, so it takes the terminal
+// (no plain-error requeue) path.
 func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 
-	t.Run("missing selected namespace", func(t *testing.T) {
+	t.Run("missing selected namespace is terminal at both stages", func(t *testing.T) {
 		bc := &backupcontentv1.BackupContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
 			Spec: backupcontentv1.BackupContentSpec{
@@ -208,22 +208,23 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 				NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
 			},
 		}
-		// app-ns is absent -> missing-namespace warning.
+		// app-ns is absent -> missing-namespace finding.
 		h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc})
 
-		// Prep: a warning, Prep completes.
-		warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
-		assert.NoError(t, err)
-		assert.NotEmpty(t, warnings)
+		// Prep: terminal.
+		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+		assert.Error(t, err)
+		assert.True(t, IsBRFailedValidationError(err), "a missing namespace is terminal at Prep")
+		assert.Contains(t, err.Error(), "app-ns")
 
-		// Upgrade pre-pivot: the same condition is now terminal.
+		// Upgrade pre-pivot: identically terminal.
 		_, err = h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}}, &BackupTracker{})
 		assert.Error(t, err)
 		assert.True(t, IsBRFailedValidationError(err), "a missing namespace is terminal at pre-pivot")
 		assert.Contains(t, err.Error(), "app-ns")
 	})
 
-	t.Run("missing named object", func(t *testing.T) {
+	t.Run("missing named object is terminal at both stages", func(t *testing.T) {
 		bc := &backupcontentv1.BackupContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "bc2", Namespace: "lca-ns"},
 			Spec: backupcontentv1.BackupContentSpec{
@@ -236,9 +237,10 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 		// app-ns exists but cm-missing does not.
 		h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc}, nsObj("app-ns"))
 
-		warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc2"}})
-		assert.NoError(t, err)
-		assert.NotEmpty(t, warnings)
+		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc2"}})
+		assert.Error(t, err)
+		assert.True(t, IsBRFailedValidationError(err))
+		assert.Contains(t, err.Error(), "cm-missing")
 
 		_, err = h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc2"}}, &BackupTracker{})
 		assert.Error(t, err)
@@ -269,12 +271,13 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 				NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
 			},
 		}
-		h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc}, nsObj("app-ns"))
+		// app-ns exists and holds a configmap, so the unnamed selection is valid at Prep.
+		cm := newUnstructuredWithLabels("ConfigMap", "cm", "app-ns", nil)
+		h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc}, nsObj("app-ns"), cm)
 
-		// Prep: the original selection is valid — no findings and no warnings.
-		warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc3"}})
+		// Prep: the original selection is fully valid — no findings.
+		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc3"}})
 		assert.NoError(t, err)
-		assert.Empty(t, warnings)
 
 		// After Prep: an edit introduces a wrong-scope exclusion.
 		edited := &backupcontentv1.BackupContent{}
@@ -312,9 +315,8 @@ func TestBackupContentValidEditAfterPrepIsHonored(t *testing.T) {
 	h, tmp := startBackupTestHandler(t, "lca-ns", []runtime.Object{nsA, nsB, cmA, cmB}, bc)
 
 	// Prep: the original selection (ns-a) is valid.
-	warnings, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 	assert.NoError(t, err)
-	assert.Empty(t, warnings)
 
 	// A valid edit after Prep: retarget to a different existing namespace.
 	edited := &backupcontentv1.BackupContent{}
@@ -369,7 +371,7 @@ func TestBackupContentPrePivotTransientFailureIsTerminal(t *testing.T) {
 		},
 	}
 	// The reference resolves from the typed client, but discovery fails transiently on
-	// every attempt, so ValidateSelectionModels returns a persistent transient error.
+	// every attempt, so ValidateBackupSelection returns a persistent transient error.
 	newHandler := func() *BRHandler {
 		return &BRHandler{
 			Client:        newBackupContentTypedClient(t, bc),
@@ -393,7 +395,7 @@ func TestBackupContentPrePivotTransientFailureIsTerminal(t *testing.T) {
 
 	t.Run("prep: persistent transient failure stays retryable", func(t *testing.T) {
 		h := newHandler()
-		_, err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
+		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 		assert.Error(t, err)
 		assert.False(t, IsBRFailedError(err), "Prep must requeue on a transient failure, not fail terminally")
 		assert.False(t, IsBRFailedValidationError(err))

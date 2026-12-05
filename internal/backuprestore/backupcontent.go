@@ -46,18 +46,19 @@ const logicalVolumesStatusResource = "logicalvolumes"
 func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibuv1.BackupContentRef, bt *BackupTracker) (*BackupTracker, error) {
 	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, refs)
 
-	// Re-validate the freshly read BackupContent CRs before capture:
-	// the referenced CRs and the objects they select can change between Prep and
-	// pre-pivot. Every shared rule is terminal at Upgrade, so any finding aborts
-	// the upgrade with a BRFailedValidationError (no requeue, original stateroot
-	// stays active); a transient discovery/API failure that persists past the
-	// bounded in-process retry is terminal here too (see below), so PrePivot does
-	// not requeue forever. Capture below stays fail-closed as defence in depth.
+	// Re-validate the freshly read BackupContent CRs before capture with the same
+	// two-layer validator used at Prep (ValidateBackupSelection): the referenced CRs
+	// and the objects they select can change between Prep and pre-pivot. Every finding
+	// is terminal, so any finding aborts the upgrade with a BRFailedValidationError (no
+	// requeue, original stateroot stays active); a transient discovery/API failure that
+	// persists past the bounded in-process retry is terminal here too (see below), so
+	// PrePivot does not requeue forever. Capture below stays fail-closed as defence in
+	// depth.
 	models := make([]SelectionModel, 0, len(backupContents))
 	for i := range backupContents {
 		models = append(models, backupContentToSelectionModel(&backupContents[i]))
 	}
-	ruleFindings, ruleErr := h.ValidateSelectionModels(ctx, models, StageUpgrade)
+	ruleFindings, ruleErr := h.ValidateBackupSelection(ctx, models)
 
 	// Check findings before the errors: every Upgrade finding is terminal, so an
 	// unresolved reference or any rule violation collected before a later transient
@@ -181,7 +182,7 @@ func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.B
 		})
 		if getErr != nil {
 			if k8serrors.IsNotFound(getErr) {
-				findings = append(findings, terminalFinding(ref.Name, "backupContent",
+				findings = append(findings, newFinding(ref.Name, "backupContent",
 					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace)))
 				continue
 			}
@@ -453,7 +454,7 @@ type exclusionSet struct {
 // scope are terminal: an unresolvable (misspelled) exclusion could otherwise let
 // an object the administrator meant to exclude be backed up and restored, and an
 // exclusion declared under the wrong scope list is silently ineffective. Failing
-// closed here matches the validator (ValidateSelectionModels), which reports the
+// closed here matches the validator (ValidateBackupSelection), which reports the
 // same findings at Prep and Upgrade.
 func (h *BRHandler) buildExclusionSet(selectors []backupcontentv1.ResourceSelector, scope ResourceScope, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (exclusionSet, error) {
 	es := exclusionSet{kinds: map[string]bool{}, names: map[string]map[string]bool{}}
