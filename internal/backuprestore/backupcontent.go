@@ -44,9 +44,53 @@ const logicalVolumesStatusResource = "logicalvolumes"
 // the shared write pass (writeCollectedBackups), which produces the identical
 // layoutVersion 1.0.0 on-disk layout as the oadpContent path.
 func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibuv1.BackupContentRef, bt *BackupTracker) (*BackupTracker, error) {
-	backupContents, err := h.resolveBackupContentRefs(ctx, refs)
-	if err != nil {
-		return bt, err
+	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, refs)
+
+	// Re-validate the freshly read BackupContent CRs before capture with the same
+	// two-layer validator used at Prep (ValidateBackupSelection): the referenced CRs
+	// and the objects they select can change between Prep and pre-pivot. Every finding
+	// is terminal, so any finding aborts the upgrade with a BRFailedValidationError (no
+	// requeue, original stateroot stays active); a transient discovery/API failure that
+	// persists past the bounded in-process retry is terminal here too (see below), so
+	// PrePivot does not requeue forever. Capture below stays fail-closed as defence in
+	// depth.
+	models := make([]SelectionModel, 0, len(backupContents))
+	for i := range backupContents {
+		models = append(models, backupContentToSelectionModel(&backupContents[i]))
+	}
+	ruleFindings, ruleErr := h.ValidateBackupSelection(ctx, models)
+
+	// Check findings before the errors: every Upgrade finding is terminal, so an
+	// unresolved reference or any rule violation collected before a later transient
+	// API failure must abort the upgrade rather than requeue (a known-bad selection
+	// will never become valid on retry).
+	findings := make([]Finding, 0, len(refFindings)+len(ruleFindings))
+	findings = append(findings, refFindings...)
+	findings = append(findings, ruleFindings...)
+	if len(findings) > 0 {
+		h.Log.Info("BackupContent validation failed at pre-pivot", "findings", findingStrings(findings))
+		return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
+	}
+	// resolveErr and ruleErr are transient API/discovery failures that already
+	// survived the bounded in-process retry in resolveBackupContentRefs /
+	// getServerPreferredResources. At Upgrade pre-pivot a persistent transient failure
+	// is terminal: returning a plain error would requeue PrePivot indefinitely and keep
+	// the node stuck in the pre-pivot window, so a persistent transient failure aborts
+	// the upgrade (BRFailedError) instead. A non-transient read error is left as a plain
+	// error so PrePivot requeues, since it may still clear (e.g. RBAC being fixed).
+	if resolveErr != nil {
+		if IsTransientError(resolveErr) {
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("persistent transient failure reading BackupContent references at pre-pivot: %s", resolveErr.Error()))
+		}
+		return bt, resolveErr
+	}
+	if ruleErr != nil {
+		if IsTransientError(ruleErr) {
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("persistent transient failure validating backup content at pre-pivot: %s", ruleErr.Error()))
+		}
+		return bt, fmt.Errorf("failed to validate backup content: %w", ruleErr)
 	}
 	if len(backupContents) == 0 {
 		h.Log.Info("No backup content found, skipping")
@@ -111,25 +155,45 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 
 // resolveBackupContentRefs resolves each name-only BackupContent reference in LCA's
 // install namespace (common.OperatorNamespace()), the same way seedImageRef's
-// pullSecretRef is resolved. A reference that does not resolve there is a terminal
-// Upgrade failure (BRFailedValidationError, surfaced through PrePivot's existing
-// IsBRFailedValidationError branch), which is also what makes a hub/spoke namespace
-// mismatch loud.
-func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.BackupContentRef) ([]backupcontentv1.BackupContent, error) {
+// pullSecretRef is resolved. This is the single, shared implementation of the
+// reference-resolution rule used by both Prep validation and Upgrade capture: every
+// name-only spec.backupContent reference must resolve to an existing BackupContent CR
+// in LCA's install namespace.
+//
+// A reference that does not resolve is collected as a terminal finding rather than
+// aborting, so the caller can report every missing reference in one pass; this is also
+// what makes a hub/spoke install-namespace mismatch loud. A non-NotFound read error is
+// returned as a transient (retryable) error alongside the CRs and findings collected so
+// far, since a missing reference already found is terminal even when a later read fails
+// transiently.
+func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.BackupContentRef) ([]backupcontentv1.BackupContent, []Finding, error) {
 	namespace := common.OperatorNamespace()
 	result := make([]backupcontentv1.BackupContent, 0, len(refs))
+	var findings []Finding
 	for _, ref := range refs {
 		bc := &backupcontentv1.BackupContent{}
-		if err := h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc); err != nil {
-			if k8serrors.IsNotFound(err) {
-				return nil, NewBRFailedValidationError("Backup",
-					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace))
+		// Read through a bounded in-process retry so a momentarily unavailable API
+		// server does not fail an otherwise valid read, matching how capture already
+		// retries transient reads. NotFound is not transient, so it returns on the
+		// first attempt and is reported as a terminal finding below; a persistent
+		// transient failure surfaces as a transient error the caller classifies.
+		getErr := retryWithBackoff(ctx, func() error {
+			return h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc) //nolint:wrapcheck
+		})
+		if getErr != nil {
+			if k8serrors.IsNotFound(getErr) {
+				findings = append(findings, newFinding(ref.Name, "backupContent",
+					fmt.Sprintf("BackupContent %q not found in namespace %q", ref.Name, namespace)))
+				continue
 			}
-			return nil, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, err)
+			// Return the findings collected so far alongside the error: a missing
+			// reference already found is a terminal finding the caller must still report
+			// even though this read failed transiently.
+			return result, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, getErr)
 		}
 		result = append(result, *bc)
 	}
-	return result, nil
+	return result, findings, nil
 }
 
 // backupContentToBackupSpec builds the synthetic BackupSpec used to order capture by
@@ -166,7 +230,7 @@ func waveString(wave *int32) string {
 }
 
 // fetchResourcesFromBackupContent fetches the resources selected by a single
-// BackupContent, honouring the CNF-26659 field semantics:
+// BackupContent, honouring the spec.backupContent field semantics:
 //   - the spec.Namespaces Namespace objects are always fetched first, so they
 //     restore in wave 0 before their contained resources;
 //   - an included entry without names lists the kind (per namespace for namespaced
@@ -186,7 +250,7 @@ func (h *BRHandler) fetchResourcesFromBackupContent(ctx context.Context, bc *bac
 	// Always include the Namespace objects so they are recreated (in wave 0) before
 	// their contained resources during restore. A missing included namespace is a
 	// configuration error (matching the oadpContent path).
-	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: namespacesResource}
 	for _, ns := range spec.Namespaces {
 		nsObj, err := h.getResourceWithRetry(ctx, h.DynamicClient.Resource(nsGVR), ns)
 		if err != nil {
@@ -214,7 +278,7 @@ func (h *BRHandler) fetchResourcesFromBackupContent(ctx context.Context, bc *bac
 	}
 
 	// Namespaced entries are fetched across the in-scope namespaces.
-	nsExcluded, err := h.buildExclusionSet(spec.ExcludedNamespacedResources, apiResourceLists)
+	nsExcluded, err := h.buildExclusionSet(spec.ExcludedNamespacedResources, ScopeNamespaced, apiResourceLists, failedGroups)
 	if err != nil {
 		return nil, err
 	}
@@ -229,13 +293,9 @@ func (h *BRHandler) fetchResourcesFromBackupContent(ctx context.Context, bc *bac
 			return nil, fmt.Errorf("namespaced resource %q selects nothing: an entry without names is only "+
 				"backed up within spec.namespaces, which is empty", entry.Kind)
 		}
-		gvr, namespaced, err := resolveRequiredGVR(entry.Kind, apiResourceLists, failedGroups)
+		gvr, err := resolveEntryGVR(entry.Kind, ScopeNamespaced, apiResourceLists, failedGroups)
 		if err != nil {
 			return nil, err
-		}
-		if !namespaced {
-			return nil, fmt.Errorf("resource %q configured as namespaced is cluster-scoped per discovery; "+
-				"move it to spec.clusterScopedResources", entry.Kind)
 		}
 		gr := gvr.GroupResource().String()
 		if nsExcluded.excludesKind(gr) {
@@ -250,18 +310,14 @@ func (h *BRHandler) fetchResourcesFromBackupContent(ctx context.Context, bc *bac
 
 	// Cluster-scoped entries are fetched in the single cluster scope (the empty
 	// namespace).
-	csExcluded, err := h.buildExclusionSet(spec.ExcludedClusterScopedResources, apiResourceLists)
+	csExcluded, err := h.buildExclusionSet(spec.ExcludedClusterScopedResources, ScopeClusterScoped, apiResourceLists, failedGroups)
 	if err != nil {
 		return nil, err
 	}
 	for _, entry := range spec.ClusterScopedResources {
-		gvr, namespaced, err := resolveRequiredGVR(entry.Kind, apiResourceLists, failedGroups)
+		gvr, err := resolveEntryGVR(entry.Kind, ScopeClusterScoped, apiResourceLists, failedGroups)
 		if err != nil {
 			return nil, err
-		}
-		if namespaced {
-			return nil, fmt.Errorf("resource %q configured as cluster-scoped is namespace-scoped per discovery; "+
-				"move it to spec.namespacedResources", entry.Kind)
 		}
 		gr := gvr.GroupResource().String()
 		if csExcluded.excludesKind(gr) {
@@ -390,28 +446,22 @@ type exclusionSet struct {
 	names map[string]map[string]bool
 }
 
-// buildExclusionSet resolves each excluded selector through the discovery-backed
-// resolver and records whether the whole kind or only specific names are excluded.
+// buildExclusionSet resolves each excluded selector through the shared
+// resolveEntryGVR rule (excluded-kind resolution and scope match) and records
+// whether the whole kind or only specific names are excluded.
 //
-// An ambiguous bare-name exclusion (one that matches more than one API group)
-// cannot be applied reliably: a differently-qualified include of the same resource
-// could still fetch an object the user meant to exclude, so the excluded object
-// would be persisted and later restored. Fail the backup in that case rather than
-// silently dropping the exclusion.
-//
-// A kind absent from cluster API discovery is skipped (with a log line): it is never
-// fetched, so it cannot be included either, which makes dropping its exclusion safe.
-func (h *BRHandler) buildExclusionSet(selectors []backupcontentv1.ResourceSelector, apiResourceLists []*metav1.APIResourceList) (exclusionSet, error) {
+// Both an unresolvable or ambiguous exclusion kind and an exclusion in the wrong
+// scope are terminal: an unresolvable (misspelled) exclusion could otherwise let
+// an object the administrator meant to exclude be backed up and restored, and an
+// exclusion declared under the wrong scope list is silently ineffective. Failing
+// closed here matches the validator (ValidateBackupSelection), which reports the
+// same findings at Prep and Upgrade.
+func (h *BRHandler) buildExclusionSet(selectors []backupcontentv1.ResourceSelector, scope ResourceScope, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (exclusionSet, error) {
 	es := exclusionSet{kinds: map[string]bool{}, names: map[string]map[string]bool{}}
 	for _, sel := range selectors {
-		gvr, _, found, err := resolveResourceGVR(sel.Kind, apiResourceLists)
+		gvr, err := resolveEntryGVR(sel.Kind, scope, apiResourceLists, failedGroups)
 		if err != nil {
 			return exclusionSet{}, fmt.Errorf("cannot apply BackupContent exclusion for %q: %w", sel.Kind, err)
-		}
-		if !found {
-			h.Log.Info("WARNING: BackupContent exclusion kind not found in cluster API discovery; it will not be applied",
-				"kind", sel.Kind, "names", sel.Names)
-			continue
 		}
 		gr := gvr.GroupResource().String()
 		if len(sel.Names) == 0 {
