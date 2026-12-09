@@ -31,11 +31,11 @@ func TestVerifyRepo(t *testing.T) {
 	}
 }
 
-func TestPullLocalVerifiesSourceObjects(t *testing.T) {
+func TestPullLocal(t *testing.T) {
 	for _, ibi := range []bool{false, true} {
 		t.Run(map[bool]string{false: "IBU", true: "IBI"}[ibi], func(t *testing.T) {
 			executor := ops.NewMockExecute(gomock.NewController(t))
-			args := []any{"ostree", "pull-local", "--untrusted"}
+			args := []any{"ostree", "pull-local"}
 			if ibi {
 				args = append(args, "--repo", "/mnt/ostree/repo")
 			}

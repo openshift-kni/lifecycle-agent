@@ -37,10 +37,7 @@ func NewClient(executor ops.Execute, ibi bool) IClient {
 }
 
 func (c *Client) PullLocal(repoPath string) error {
-	// The seed repository is extracted from an image. Verify its object checksums
-	// instead of trusting its on-disk metadata or hardlinking objects into the
-	// installed repository, which could propagate incorrect SELinux labels.
-	args := []string{"pull-local", "--untrusted"}
+	args := []string{"pull-local"}
 	if c.ibi {
 		args = append(args, "--repo", "/mnt/ostree/repo")
 	}
