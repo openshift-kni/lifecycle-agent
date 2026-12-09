@@ -306,13 +306,6 @@ func SetupStateroot(log logr.Logger, ops ops.Ops, ostreeClient ostreeclient.ICli
 	if err = ostreeClient.PullLocal(ostreeRepo); err != nil {
 		return fmt.Errorf("failed ostree pull-local: %w", err)
 	}
-	installedRepo := "/ostree/repo"
-	if ibi {
-		installedRepo = "/mnt/ostree/repo"
-	}
-	if err = ostreeClient.VerifyRepo(installedRepo); err != nil {
-		return fmt.Errorf("installed OSTree repository is corrupt after pull-local: %w", err)
-	}
 
 	if err = ostreeClient.OSInit(osname); err != nil {
 		return fmt.Errorf("failed ostree admin os-init: %w", err)
