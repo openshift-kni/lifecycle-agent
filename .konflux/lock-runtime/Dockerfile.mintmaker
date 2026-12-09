@@ -1,5 +1,5 @@
 # Due to a limitation in Mintmaker, we need to create a dummy Dockerfile that does not use ARGs
 # This should match the RUNTIME_IMAGE in container_build_args.conf
 # Mintmaker should keep these in sync automatically when it performs updates
-FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest@sha256:634691abff4461c902f152940a26d2dccdae6494b97b42cbb6b31ed3d5167b71
+FROM registry.redhat.io/ubi9/ubi-minimal-pqc:latest@sha256:5aa843d15ba1cb9b3107c26261616a6491d5f8b492b16f359bb274a78d96b514
 #
