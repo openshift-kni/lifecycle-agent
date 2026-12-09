@@ -16,10 +16,10 @@
 #   OPERATORGROUP_NAME: OperatorGroup name for allnamespaces (default: global-operators)
 #   OPERATOR_SDK: path to operator-sdk (default: <repo>/bin/operator-sdk)
 #   BUNDLE_RUN_TIMEOUT: how long to wait for the CSV to install (default: 15m)
+#   BUNDLE_RUN_ATTEMPTS: how many times to try operator-sdk run bundle (default: 3)
+#   BUNDLE_RUN_RETRY_DELAY_SECONDS: pause between a failed attempt and the next one (default: 120)
 #   CATALOGSOURCE_NAME: CatalogSource name created by operator-sdk (default: lifecycle-agent-catalog)
 #   PATCH_TIMEOUT_SECONDS: how long to wait for CatalogSource/address to appear (default: 120)
-#   SA_WAIT_TIMEOUT_SECONDS: how long to wait for default serviceaccount (default: 900)
-#   SA_WAIT_POLL_INTERVAL_SECONDS: poll interval while waiting for serviceaccount (default: 30)
 #   BUNDLE_CLEAN_BEFORE_INSTALL: run hack/bundle-clean.sh first if true (default: false)
 
 set -euo pipefail
@@ -34,10 +34,10 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 : "${LCA_NAMESPACE:=openshift-lifecycle-agent}"
 : "${OPERATORGROUP_NAME:=global-operators}"
 : "${BUNDLE_RUN_TIMEOUT:=15m}"
+: "${BUNDLE_RUN_ATTEMPTS:=3}"
+: "${BUNDLE_RUN_RETRY_DELAY_SECONDS:=120}"
 : "${CATALOGSOURCE_NAME:=lifecycle-agent-catalog}"
 : "${PATCH_TIMEOUT_SECONDS:=120}"
-: "${SA_WAIT_TIMEOUT_SECONDS:=900}"
-: "${SA_WAIT_POLL_INTERVAL_SECONDS:=30}"
 : "${BUNDLE_CLEAN_BEFORE_INSTALL:=false}"
 : "${OPERATOR_SDK:=${PROJECT_DIR}/bin/operator-sdk}"
 
@@ -66,78 +66,110 @@ if [[ -z "${BUNDLE_IMG:-}" ]]; then
     exit 2
 fi
 
-if [[ "${BUNDLE_CLEAN_BEFORE_INSTALL}" == "true" ]]; then
+for var in PATCH_TIMEOUT_SECONDS BUNDLE_RUN_ATTEMPTS; do
+    if [[ ! "${!var}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${var} must be a positive integer, got: ${!var}"
+        exit 2
+    fi
+done
+if [[ ! "${BUNDLE_RUN_RETRY_DELAY_SECONDS}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: BUNDLE_RUN_RETRY_DELAY_SECONDS must be a non-negative integer, got: ${BUNDLE_RUN_RETRY_DELAY_SECONDS}"
+    exit 2
+fi
+
+# Remove an earlier install or a failed attempt.
+clean_bundle() {
     INSTALL_MODE="${INSTALL_MODE}" \
         LCA_NAMESPACE="${LCA_NAMESPACE}" \
         CATALOGSOURCE_NAME="${CATALOGSOURCE_NAME}" \
         OPERATOR_SDK="${OPERATOR_SDK}" \
         BUNDLE_NAMESPACE="${BUNDLE_NAMESPACE}" \
-        bash "$(dirname "${BASH_SOURCE[0]}")/bundle-clean.sh"
+        bash "${SCRIPT_DIR}/bundle-clean.sh"
+}
+
+install_exists() {
+    if oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
+        return 0
+    fi
+    grep -q lifecycle-agent < <(oc get subscription -n "${BUNDLE_NAMESPACE}" -o name 2>/dev/null)
+}
+
+if [[ "${BUNDLE_CLEAN_BEFORE_INSTALL}" == "true" ]]; then
+    clean_bundle
+elif install_exists; then
+    # A retry would clean up this install.
+    echo "ERROR: lifecycle-agent is already installed in ${BUNDLE_NAMESPACE}. Use 'make bundle-reinstall' to replace it."
+    exit 1
 fi
 
 echo "Installing lifecycle-agent bundle (INSTALL_MODE=${INSTALL_MODE}, olm=${OLM_INSTALL_MODE}, namespace=${BUNDLE_NAMESPACE})"
 
 oc create ns "${BUNDLE_NAMESPACE}" 2>/dev/null || true
 
-if [[ ! "${SA_WAIT_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: SA_WAIT_TIMEOUT_SECONDS must be a positive integer, got: ${SA_WAIT_TIMEOUT_SECONDS}"
-    exit 2
-fi
-if [[ ! "${SA_WAIT_POLL_INTERVAL_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: SA_WAIT_POLL_INTERVAL_SECONDS must be a positive integer, got: ${SA_WAIT_POLL_INTERVAL_SECONDS}"
-    exit 2
-fi
+# One attempt. Called from a condition, where "set -e" is off, so failures return explicitly.
+run_bundle() {
+    local addr host port newaddr patch sdk_pid
 
-SA_WAIT_MAX_ATTEMPTS=$(( (SA_WAIT_TIMEOUT_SECONDS + SA_WAIT_POLL_INTERVAL_SECONDS - 1) / SA_WAIT_POLL_INTERVAL_SECONDS ))
-echo "Waiting for default serviceaccount in ${BUNDLE_NAMESPACE} (timeout=${SA_WAIT_TIMEOUT_SECONDS}s, poll=${SA_WAIT_POLL_INTERVAL_SECONDS}s)"
-for _i in $(seq 1 "${SA_WAIT_MAX_ATTEMPTS}"); do
-    if oc get serviceaccount default -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
+    "${OPERATOR_SDK}" --security-context-config restricted -n "${BUNDLE_NAMESPACE}" \
+        run bundle --timeout="${BUNDLE_RUN_TIMEOUT}" "${BUNDLE_IMG}" --install-mode="${OLM_INSTALL_MODE}" &
+    sdk_pid=$!
+
+    for _i in $(seq 1 "${PATCH_TIMEOUT_SECONDS}"); do
+        # Nothing left to patch once operator-sdk has exited.
+        if ! kill -0 "${sdk_pid}" 2>/dev/null; then
+            break
+        fi
+
+        if ! oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
+            sleep 1
+            continue
+        fi
+
+        addr="$(oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" -o jsonpath='{.spec.address}' 2>/dev/null || true)"
+        if [[ -z "${addr}" ]]; then
+            # CatalogSource can exist briefly before spec.address is populated.
+            sleep 1
+            continue
+        fi
+
+        # Already bracketed -> nothing to do.
+        case "${addr}" in
+            \[*\]*) break ;;
+        esac
+
+        # Patch unbracketed IPv6 "host:port" (port must be numeric).
+        if [[ "${addr}" =~ ^([0-9A-Fa-f:]+):([0-9]+)$ ]]; then
+            host="${BASH_REMATCH[1]}"
+            port="${BASH_REMATCH[2]}"
+            newaddr="[${host}]:${port}"
+            echo "Patching catalogsource/${CATALOGSOURCE_NAME} in ${BUNDLE_NAMESPACE} spec.address: ${addr} -> ${newaddr}"
+            patch="$(printf '{"spec":{"address":"%s"}}' "${newaddr}")"
+            if ! oc patch "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" --type=merge -p "${patch}"; then
+                kill "${sdk_pid}" 2>/dev/null || true
+                wait "${sdk_pid}" 2>/dev/null || true
+                return 1
+            fi
+        fi
+        break
+    done
+
+    wait "${sdk_pid}"
+}
+
+# A new cluster may not be ready for the bundle yet, so retry.
+# Clean up between attempts and keep the namespace.
+attempt=1
+while true; do
+    echo "Running the bundle (attempt ${attempt}/${BUNDLE_RUN_ATTEMPTS})"
+    if run_bundle; then
         break
     fi
-    sleep "${SA_WAIT_POLL_INTERVAL_SECONDS}"
+    if (( attempt >= BUNDLE_RUN_ATTEMPTS )); then
+        echo "ERROR: operator-sdk run bundle failed after ${attempt} attempt(s)"
+        exit 1
+    fi
+    echo "Attempt ${attempt} failed. Cleaning up and trying again in ${BUNDLE_RUN_RETRY_DELAY_SECONDS}s"
+    BUNDLE_CLEAN_KEEP_NAMESPACE=true clean_bundle || echo "WARNING: cleanup after the failed attempt did not finish"
+    sleep "${BUNDLE_RUN_RETRY_DELAY_SECONDS}"
+    attempt=$((attempt + 1))
 done
-if ! oc get serviceaccount default -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
-    echo "ERROR: timed out waiting for serviceaccount/default in ${BUNDLE_NAMESPACE}"
-    exit 1
-fi
-
-"${OPERATOR_SDK}" --security-context-config restricted -n "${BUNDLE_NAMESPACE}" \
-    run bundle --timeout="${BUNDLE_RUN_TIMEOUT}" "${BUNDLE_IMG}" --install-mode="${OLM_INSTALL_MODE}" &
-sdk_pid=$!
-
-if [[ ! "${PATCH_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: PATCH_TIMEOUT_SECONDS must be a positive integer, got: ${PATCH_TIMEOUT_SECONDS}"
-    exit 2
-fi
-
-for _i in $(seq 1 "${PATCH_TIMEOUT_SECONDS}"); do
-    if ! oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
-        sleep 1
-        continue
-    fi
-
-    addr="$(oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" -o jsonpath='{.spec.address}' 2>/dev/null || true)"
-    if [[ -z "${addr}" ]]; then
-        # CatalogSource can exist briefly before spec.address is populated.
-        sleep 1
-        continue
-    fi
-
-    # Already bracketed -> nothing to do.
-    case "${addr}" in
-        \[*\]*) break ;;
-    esac
-
-    # Patch unbracketed IPv6 "host:port" (port must be numeric).
-    if [[ "${addr}" =~ ^([0-9A-Fa-f:]+):([0-9]+)$ ]]; then
-        host="${BASH_REMATCH[1]}"
-        port="${BASH_REMATCH[2]}"
-        newaddr="[${host}]:${port}"
-        echo "Patching catalogsource/${CATALOGSOURCE_NAME} in ${BUNDLE_NAMESPACE} spec.address: ${addr} -> ${newaddr}"
-        patch="$(printf '{"spec":{"address":"%s"}}' "${newaddr}")"
-        oc patch "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" --type=merge -p "${patch}"
-    fi
-    break
-done
-
-wait "${sdk_pid}"
