@@ -277,10 +277,6 @@ func SetupStateroot(log logr.Logger, ops ops.Ops, ostreeClient ostreeclient.ICli
 	); err != nil {
 		return fmt.Errorf("failed to extract ostree.tgz: %w", err)
 	}
-	if err := ostreeClient.VerifyRepo(ostreeRepo); err != nil {
-		return fmt.Errorf("seed OSTree repository is corrupt after extraction: %w", err)
-	}
-
 	// example:
 	// seedBootedID: rhcos-ed4ab3244a76c6503a21441da650634b5abd25aba4255ca116782b2b3020519c.1
 	// seedBootedDeployment: ed4ab3244a76c6503a21441da650634b5abd25aba4255ca116782b2b3020519c.1
@@ -309,13 +305,6 @@ func SetupStateroot(log logr.Logger, ops ops.Ops, ostreeClient ostreeclient.ICli
 
 	if err = ostreeClient.PullLocal(ostreeRepo); err != nil {
 		return fmt.Errorf("failed ostree pull-local: %w", err)
-	}
-	installedRepo := "/ostree/repo"
-	if ibi {
-		installedRepo = "/mnt/ostree/repo"
-	}
-	if err = ostreeClient.VerifyRepo(installedRepo); err != nil {
-		return fmt.Errorf("installed OSTree repository is corrupt after pull-local: %w", err)
 	}
 
 	if err = ostreeClient.OSInit(osname); err != nil {

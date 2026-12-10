@@ -14,7 +14,11 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func TestSetupStaterootRejectsCorruptExtractedRepo(t *testing.T) {
+// SetupStateroot must not verify the seed repository. ARM 64k seeds carry a
+// mismatched rpmdb.sqlite-shm object (OCPBUGS-136129); only the disconnected
+// preflight checks the seed, before the disk is touched. The ostree mock has no
+// expectations, so any VerifyRepo call fails this test.
+func TestSetupStaterootDoesNotVerifySeedRepo(t *testing.T) {
 	originalMkdirTemp := osMkdirTemp
 	osMkdirTemp = func(_ string, pattern string) (string, error) {
 		return os.MkdirTemp(t.TempDir(), pattern)
@@ -26,13 +30,14 @@ func TestSetupStaterootRejectsCorruptExtractedRepo(t *testing.T) {
 	client := ostreeclient.NewMockIClient(ctrl)
 	seedImage := "example.com/seed:latest"
 
-	operations.EXPECT().MountImage(seedImage).Return("/seed", nil)
-	operations.EXPECT().ExtractTarWithSELinux("/seed/ostree.tgz", gomock.Any()).Return(nil)
-	client.EXPECT().VerifyRepo(gomock.Any()).Return(errors.New("object checksum mismatch"))
+	operations.EXPECT().MountImage(seedImage).Return(t.TempDir(), nil)
+	operations.EXPECT().ExtractTarWithSELinux(gomock.Any(), gomock.Any()).Return(nil)
 	operations.EXPECT().UnmountAndRemoveImage(seedImage).Return(nil)
 
+	// The empty mountpoint has no rpm-ostree.json, so SetupStateroot stops at the
+	// step right after extraction.
 	err := SetupStateroot(logr.Discard(), operations, client, nil, seedImage, "4.22.16", true)
-	assert.ErrorContains(t, err, "seed OSTree repository is corrupt after extraction: object checksum mismatch")
+	assert.ErrorContains(t, err, "failed to get booted stateroot id")
 }
 
 func TestVerifySeedOSTreeRejectsCorruptionBeforeDiskPreparation(t *testing.T) {
