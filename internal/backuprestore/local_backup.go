@@ -348,7 +348,8 @@ func (h *BRHandler) writeRestoreGroup(groupDir, groupDirName string, bucket []co
 			data, err := k8syaml.Marshal(resource.Object)
 			if err != nil {
 				bt.FailedBackups = append(bt.FailedBackups, c.spec.Name)
-				return nil, fmt.Errorf("failed to marshal resource: %w", err)
+				return nil, NewBRFailedError("Backup",
+					fmt.Sprintf("failed to marshal resource: %s", err.Error()))
 			}
 
 			ns := resource.GetNamespace()
@@ -889,7 +890,8 @@ func writeGroupRestoreConfig(groupDir, groupDirName string, entries []groupResto
 
 	data, err := json.Marshal(cfg)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal restore config: %w", err)
+		return "", NewBRFailedError("Backup",
+			fmt.Sprintf("failed to marshal restore config: %s", err.Error()))
 	}
 
 	cfgPath := filepath.Join(groupDir, restoreConfigFileName)
