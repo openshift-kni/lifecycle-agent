@@ -18,6 +18,7 @@ package backuprestore
 
 import (
 	"context"
+	"fmt"
 
 	backupcontentv1 "github.com/openshift-kni/lifecycle-agent/api/backupcontent/v1"
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
@@ -55,18 +56,22 @@ func backupContentToSelectionModel(bc *backupcontentv1.BackupContent) SelectionM
 }
 
 // ValidateBackupContent validates the configured spec.backupContent during Prep
-// (read-only). It resolves the referenced CRs and runs the shared two-layer
-// validator (ValidateBackupSelection) against their selection models. Validation is
-// identical to the Upgrade pre-pivot re-validation: every finding is terminal, so any
-// finding becomes a single aggregated BRFailedValidationError (Prep fails terminally,
-// no requeue), and a transient discovery/API failure is returned as a plain error so
-// Prep requeues instead of failing.
+// (read-only). It resolves the referenced CRs and runs the shared two-layer validator
+// (ValidateBackupSelection) against their selection models. At Prep validation is
+// non-terminal: any error — a resolution/API failure or a validation finding —
+// requeues Prep rather than failing it, since BackupContent is re-validated terminally
+// at Upgrade pre-pivot and a misconfiguration can still be corrected before the upgrade
+// window. The resolution and validation errors are each checked right after their call
+// and returned (requeue); findings are always logged in full first so the controller
+// log keeps the complete detail even when the returned (condition) message is summarised.
 func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []ibuv1.BackupContentRef) error {
-	// Collect findings before acting on any transient error: a terminal configuration
-	// finding (e.g. a missing reference) must fail Prep terminally even if a later
-	// lookup failed transiently, since requeuing would never make a known-bad
-	// configuration valid.
 	backupContents, refFindings, resolveErr := h.resolveBackupContentRefs(ctx, backupContent)
+	if resolveErr != nil {
+		if len(refFindings) > 0 {
+			h.Log.Info("BackupContent validation findings", "findings", findingStrings(refFindings))
+		}
+		return fmt.Errorf("failed to resolve backup content references: %w", resolveErr)
+	}
 
 	models := make([]SelectionModel, 0, len(backupContents))
 	for i := range backupContents {
@@ -74,22 +79,21 @@ func (h *BRHandler) ValidateBackupContent(ctx context.Context, backupContent []i
 	}
 
 	valFindings, valErr := h.ValidateBackupSelection(ctx, models)
+	if valErr != nil {
+		if len(valFindings) > 0 {
+			h.Log.Info("BackupContent validation findings", "findings", findingStrings(valFindings))
+		}
+		return fmt.Errorf("failed to validate backup content: %w", valErr)
+	}
 
+	// Findings are non-terminal at Prep: return them so Prep requeues with a meaningful
+	// message, after logging the full set.
 	findings := make([]Finding, 0, len(refFindings)+len(valFindings))
 	findings = append(findings, refFindings...)
 	findings = append(findings, valFindings...)
 	if len(findings) > 0 {
 		h.Log.Info("BackupContent validation failed", "findings", findingStrings(findings))
-		return NewBRFailedValidationError("Backup", findingsMessage(findings))
-	}
-
-	// No terminal finding is known. If a lookup failed transiently, propagate it so
-	// Prep requeues rather than reporting an incomplete validation as successful.
-	if resolveErr != nil {
-		return resolveErr
-	}
-	if valErr != nil {
-		return valErr
+		return fmt.Errorf("backup content validation failed: %s", findingsMessage(findings))
 	}
 
 	h.Log.Info("BackupContent validated", "backupContent", backupContent)

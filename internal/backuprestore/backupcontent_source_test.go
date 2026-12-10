@@ -99,39 +99,47 @@ func TestValidateBackupContentDanglingReferences(t *testing.T) {
 	err := h.ValidateBackupContent(context.Background(),
 		[]ibuv1.BackupContentRef{{Name: "absent-a"}, {Name: "absent-b"}})
 	assert.Error(t, err)
-	assert.True(t, IsBRFailedValidationError(err), "a missing reference is terminal in Prep")
+	// At Prep validation is non-terminal: a missing reference requeues (so it can still
+	// be corrected before Upgrade), it does not fail Prep terminally.
+	assert.False(t, IsBRFailedValidationError(err), "a missing reference requeues at Prep, not terminal")
+	assert.False(t, IsBRFailedError(err))
 	// One-pass: both missing references are reported.
 	assert.Contains(t, err.Error(), "absent-a")
 	assert.Contains(t, err.Error(), "absent-b")
 }
 
-func TestValidateBackupContentTerminalRule(t *testing.T) {
+// TestValidateBackupContentRuleFindingRequeuesAtPrep verifies that a rule finding (an
+// unknown kind) requeues Prep non-terminally rather than failing it: at Prep validation
+// is non-terminal, and the same finding is terminal only at Upgrade pre-pivot.
+func TestValidateBackupContentRuleFindingRequeuesAtPrep(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 	bc := &backupcontentv1.BackupContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
 		Spec: backupcontentv1.BackupContentSpec{
 			Namespaces:          []string{"app-ns"},
-			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "widgets"}}, // unknown kind -> terminal
+			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "widgets"}}, // unknown kind
 		},
 	}
 	h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc}, nsObj("app-ns"))
 
-	// A terminal finding fails Prep via the returned error.
+	// A rule finding requeues Prep via a non-terminal returned error.
 	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 	assert.Error(t, err)
-	assert.True(t, IsBRFailedValidationError(err))
+	assert.False(t, IsBRFailedValidationError(err), "a rule finding requeues at Prep, not terminal")
+	assert.False(t, IsBRFailedError(err))
 	assert.Contains(t, err.Error(), "widgets")
 }
 
-// TestValidateBackupContentMissingNamespaceIsTerminal verifies that a live finding
-// (a missing selected namespace) is terminal at Prep now that validation is identical
-// and terminal in both stages — there are no Prep-only warnings.
-func TestValidateBackupContentMissingNamespaceIsTerminal(t *testing.T) {
+// TestValidateBackupContentMissingNamespaceRequeuesAtPrep verifies that a live finding
+// (a missing selected namespace) requeues Prep non-terminally: at Prep validation is
+// non-terminal, so a misconfiguration can still be corrected before the upgrade window.
+// The same finding is terminal at Upgrade pre-pivot.
+func TestValidateBackupContentMissingNamespaceRequeuesAtPrep(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 	bc := &backupcontentv1.BackupContent{
 		ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
 		Spec: backupcontentv1.BackupContentSpec{
-			Namespaces:          []string{"missing-ns"}, // missing namespace -> terminal in both stages
+			Namespaces:          []string{"missing-ns"}, // missing namespace -> finding in both stages
 			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
 		},
 	}
@@ -139,8 +147,9 @@ func TestValidateBackupContentMissingNamespaceIsTerminal(t *testing.T) {
 	h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc})
 
 	err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
-	assert.Error(t, err, "a missing namespace is terminal at Prep")
-	assert.True(t, IsBRFailedValidationError(err))
+	assert.Error(t, err, "a missing namespace produces an error at Prep")
+	assert.False(t, IsBRFailedValidationError(err), "a missing namespace requeues at Prep, not terminal")
+	assert.False(t, IsBRFailedError(err))
 	assert.Contains(t, err.Error(), "missing-ns")
 }
 
@@ -163,11 +172,12 @@ func TestValidateBackupContentTransientDiscovery(t *testing.T) {
 	assert.False(t, IsBRFailedValidationError(err), "a transient discovery failure must not be terminal")
 }
 
-// TestValidateBackupContentTerminalFindingSurvivesTransientError verifies that a
-// terminal finding collected before a transient API failure still fails Prep
-// terminally: a missing reference is reported even though discovery then
-// fails transiently, so Prep does not requeue forever on a known-bad config.
-func TestValidateBackupContentTerminalFindingSurvivesTransientError(t *testing.T) {
+// TestValidateBackupContentPrepRequeuesOnError verifies that at Prep a resolution/API
+// failure requeues non-terminally even when a reference finding was already collected.
+// Prep validation is non-terminal: the validation error is checked right after the
+// validation call and returned (requeue) so the configuration can still be corrected
+// before the upgrade window; it does not fail Prep terminally.
+func TestValidateBackupContentPrepRequeuesOnError(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 	withFastTransientBackoff(t)
 	bc := &backupcontentv1.BackupContent{
@@ -179,28 +189,27 @@ func TestValidateBackupContentTerminalFindingSurvivesTransientError(t *testing.T
 	}
 	c := newBackupContentTypedClient(t, bc)
 	dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme())
-	// Discovery fails transiently, so the shared validator returns a transient error.
+	// Discovery fails, so the shared validator returns an error.
 	h := &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: &fullFailDiscovery{}, Log: logr.Discard()}
 
-	// "absent" is a missing reference (terminal finding); "present" resolves.
+	// "absent" is a missing reference (finding); "present" resolves but discovery fails.
 	err := h.ValidateBackupContent(context.Background(),
 		[]ibuv1.BackupContentRef{{Name: "present"}, {Name: "absent"}})
 	assert.Error(t, err)
-	assert.True(t, IsBRFailedValidationError(err),
-		"a known terminal finding must fail Prep terminally even when a later lookup fails transiently")
-	assert.Contains(t, err.Error(), "absent")
+	assert.False(t, IsBRFailedValidationError(err), "Prep requeues, it does not fail terminally")
+	assert.False(t, IsBRFailedError(err))
 }
 
 // TestBackupContentIntroducedAfterPrep covers invalid BackupContent configurations.
-// Because validation is now identical and terminal in both stages, a configuration
-// that is invalid is terminal at BOTH Prep and Upgrade pre-pivot (no Prep-only
-// warnings); the live findings below assert that identical terminal behavior. It also
-// asserts the pre-pivot failure is a BRFailedValidationError, so it takes the terminal
-// (no plain-error requeue) path.
+// A configuration that is invalid produces the same findings at both stages, but the
+// stages treat them differently: at Prep validation is non-terminal (any finding
+// requeues so it can still be corrected before the upgrade window), while at Upgrade
+// pre-pivot every finding is terminal and aborts the upgrade (BRFailedValidationError,
+// no plain-error requeue).
 func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 
-	t.Run("missing selected namespace is terminal at both stages", func(t *testing.T) {
+	t.Run("missing selected namespace: requeue at Prep, terminal at pre-pivot", func(t *testing.T) {
 		bc := &backupcontentv1.BackupContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "bc1", Namespace: "lca-ns"},
 			Spec: backupcontentv1.BackupContentSpec{
@@ -211,20 +220,21 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 		// app-ns is absent -> missing-namespace finding.
 		h := newBackupContentValidationHandler(t, []*backupcontentv1.BackupContent{bc})
 
-		// Prep: terminal.
+		// Prep: non-terminal requeue.
 		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}})
 		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err), "a missing namespace is terminal at Prep")
+		assert.False(t, IsBRFailedValidationError(err), "a missing namespace requeues at Prep, not terminal")
+		assert.False(t, IsBRFailedError(err))
 		assert.Contains(t, err.Error(), "app-ns")
 
-		// Upgrade pre-pivot: identically terminal.
+		// Upgrade pre-pivot: terminal.
 		_, err = h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc1"}}, &BackupTracker{})
 		assert.Error(t, err)
 		assert.True(t, IsBRFailedValidationError(err), "a missing namespace is terminal at pre-pivot")
 		assert.Contains(t, err.Error(), "app-ns")
 	})
 
-	t.Run("missing named object is terminal at both stages", func(t *testing.T) {
+	t.Run("missing named object: requeue at Prep, terminal at pre-pivot", func(t *testing.T) {
 		bc := &backupcontentv1.BackupContent{
 			ObjectMeta: metav1.ObjectMeta{Name: "bc2", Namespace: "lca-ns"},
 			Spec: backupcontentv1.BackupContentSpec{
@@ -239,7 +249,8 @@ func TestBackupContentIntroducedAfterPrep(t *testing.T) {
 
 		err := h.ValidateBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc2"}})
 		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err))
+		assert.False(t, IsBRFailedValidationError(err), "a missing named object requeues at Prep, not terminal")
+		assert.False(t, IsBRFailedError(err))
 		assert.Contains(t, err.Error(), "cm-missing")
 
 		_, err = h.startBackupFromBackupContent(context.Background(), []ibuv1.BackupContentRef{{Name: "bc2"}}, &BackupTracker{})

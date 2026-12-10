@@ -40,7 +40,6 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/openshift-kni/lifecycle-agent/internal/backuprestore"
 	"github.com/openshift-kni/lifecycle-agent/internal/common"
 	"github.com/openshift-kni/lifecycle-agent/internal/extramanifest"
 	"github.com/openshift-kni/lifecycle-agent/internal/precache"
@@ -457,16 +456,13 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 	}
 
 	// Validate spec.backupContent (read-only) so misconfiguration is caught during
-	// Prep, before the upgrade window. Validation is identical and terminal in Prep and
-	// Upgrade pre-pivot: any finding is returned as a BRFailedValidationError and fails
-	// Prep without requeue; a transient discovery/API failure is wrapped as retryable so
-	// Prep requeues instead of failing.
+	// Prep, before the upgrade window. At Prep validation is non-terminal: any error — a
+	// validation finding or a transient discovery/API failure — is wrapped as retryable
+	// so Prep requeues rather than failing. BackupContent is re-validated terminally at
+	// Upgrade pre-pivot, so a misconfiguration can still be corrected before then.
 	if len(ibu.Spec.BackupContent) != 0 {
 		if err := r.BackupRestore.ValidateBackupContent(ctx, ibu.Spec.BackupContent); err != nil {
-			if backuprestore.IsBRFailedValidationError(err) {
-				return fmt.Errorf("failed to validate backup content: %w", err)
-			}
-			return &retryableValidationError{err: fmt.Errorf("transient error validating backup content: %w", err)}
+			return &retryableValidationError{err: fmt.Errorf("error validating backup content: %w", err)}
 		}
 	}
 
@@ -584,12 +580,17 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 
 			r.Log.Info("Validating IBU spec")
 			if err := r.validateIBUSpec(ctx, ibu); err != nil {
-				// A transient discovery/API failure while validating the spec (e.g.
-				// spec.backupContent) must requeue rather than terminally fail Prep.
-				// Every other validation error is a configuration error and fails Prep
-				// without requeue.
+				// A BackupContent validation error (a finding or a transient discovery/API
+				// failure) must requeue rather than terminally fail Prep, since
+				// BackupContent is re-validated at Upgrade pre-pivot and a misconfiguration
+				// can still be corrected before then. Surface the detail in the Prep
+				// condition so the user sees why it is retrying. Every other validation error
+				// is a configuration error and fails Prep without requeue.
 				var retryable *retryableValidationError
 				if errors.As(err, &retryable) {
+					msg := fmt.Sprintf("Validating IBU spec, will retry: %s", err.Error())
+					r.Log.Info(msg)
+					utils.SetPrepStatusInProgress(ibu, msg)
 					return requeueWithError(fmt.Errorf("transient error validating IBU spec, will retry: %w", err))
 				}
 				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate IBU spec: %s", err.Error()), ibu)

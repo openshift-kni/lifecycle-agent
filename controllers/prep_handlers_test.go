@@ -108,9 +108,10 @@ func newBackupContentIBU() *ibuv1.ImageBasedUpgrade {
 	}
 }
 
-// TestValidateIBUSpecBackupContentTerminal verifies a terminal BackupContent
-// finding fails Prep (surfaced as a BRFailedValidationError).
-func TestValidateIBUSpecBackupContentTerminal(t *testing.T) {
+// TestValidateIBUSpecBackupContentFindingRequeues verifies a BackupContent validation
+// finding is non-terminal at Prep: it is wrapped as retryable so Prep requeues instead
+// of failing (BackupContent is re-validated terminally at Upgrade pre-pivot).
+func TestValidateIBUSpecBackupContentFindingRequeues(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 	mockBR := mock_backuprestore.NewMockBackuperRestorer(ctrl)
@@ -119,14 +120,12 @@ func TestValidateIBUSpecBackupContentTerminal(t *testing.T) {
 
 	mockBR.EXPECT().
 		ValidateBackupContent(gomock.Any(), ibu.Spec.BackupContent).
-		Return(backuprestore.NewBRFailedValidationError("Backup", "widgets not found"))
+		Return(fmt.Errorf("backup content validation failed: widgets not found"))
 
 	err := r.validateIBUSpec(context.Background(), ibu)
 	assert.Error(t, err)
-	assert.True(t, backuprestore.IsBRFailedValidationError(err), "terminal finding must be a validation error")
-
 	var retryable *retryableValidationError
-	assert.False(t, errors.As(err, &retryable), "a terminal finding must not be retryable")
+	assert.True(t, errors.As(err, &retryable), "a BackupContent finding must requeue Prep, not fail terminally")
 }
 
 // TestValidateIBUSpecBackupContentValid verifies a valid BackupContent completes Prep

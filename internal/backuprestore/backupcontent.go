@@ -48,49 +48,43 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 
 	// Re-validate the freshly read BackupContent CRs before capture with the same
 	// two-layer validator used at Prep (ValidateBackupSelection): the referenced CRs
-	// and the objects they select can change between Prep and pre-pivot. Every finding
-	// is terminal, so any finding aborts the upgrade with a BRFailedValidationError (no
-	// requeue, original stateroot stays active); a transient discovery/API failure that
-	// persists past the bounded in-process retry is terminal here too (see below), so
-	// PrePivot does not requeue forever. Capture below stays fail-closed as defence in
-	// depth.
+	// and the objects they select can change between Prep and pre-pivot. At Upgrade
+	// pre-pivot every error is terminal — a resolution/validation error (transient or
+	// not) and every finding abort the upgrade (no requeue, original stateroot stays
+	// active) rather than requeue PrePivot indefinitely and strand the node in the
+	// pre-pivot window. Capture below stays fail-closed as defence in depth.
 	models := make([]SelectionModel, 0, len(backupContents))
 	for i := range backupContents {
 		models = append(models, backupContentToSelectionModel(&backupContents[i]))
 	}
 	ruleFindings, ruleErr := h.ValidateBackupSelection(ctx, models)
 
-	// Check findings before the errors: every Upgrade finding is terminal, so an
-	// unresolved reference or any rule violation collected before a later transient
-	// API failure must abort the upgrade rather than requeue (a known-bad selection
-	// will never become valid on retry).
 	findings := make([]Finding, 0, len(refFindings)+len(ruleFindings))
 	findings = append(findings, refFindings...)
 	findings = append(findings, ruleFindings...)
+
+	// Check the resolution/validation errors before the findings, returning them as
+	// terminal, but log the findings collected so far first so the controller log keeps
+	// the full validation detail even when we abort on the error.
+	if resolveErr != nil {
+		if len(findings) > 0 {
+			h.Log.Info("BackupContent validation findings at pre-pivot", "findings", findingStrings(findings))
+		}
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to resolve BackupContent references at pre-pivot: %s", resolveErr.Error()))
+	}
+	if ruleErr != nil {
+		if len(findings) > 0 {
+			h.Log.Info("BackupContent validation findings at pre-pivot", "findings", findingStrings(findings))
+		}
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to validate backup content at pre-pivot: %s", ruleErr.Error()))
+	}
+
+	// Then the findings: any finding is terminal at pre-pivot.
 	if len(findings) > 0 {
 		h.Log.Info("BackupContent validation failed at pre-pivot", "findings", findingStrings(findings))
 		return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
-	}
-	// resolveErr and ruleErr are transient API/discovery failures that already
-	// survived the bounded in-process retry in resolveBackupContentRefs /
-	// getServerPreferredResources. At Upgrade pre-pivot a persistent transient failure
-	// is terminal: returning a plain error would requeue PrePivot indefinitely and keep
-	// the node stuck in the pre-pivot window, so a persistent transient failure aborts
-	// the upgrade (BRFailedError) instead. A non-transient read error is left as a plain
-	// error so PrePivot requeues, since it may still clear (e.g. RBAC being fixed).
-	if resolveErr != nil {
-		if IsTransientError(resolveErr) {
-			return bt, NewBRFailedError("Backup",
-				fmt.Sprintf("persistent transient failure reading BackupContent references at pre-pivot: %s", resolveErr.Error()))
-		}
-		return bt, resolveErr
-	}
-	if ruleErr != nil {
-		if IsTransientError(ruleErr) {
-			return bt, NewBRFailedError("Backup",
-				fmt.Sprintf("persistent transient failure validating backup content at pre-pivot: %s", ruleErr.Error()))
-		}
-		return bt, fmt.Errorf("failed to validate backup content: %w", ruleErr)
 	}
 	if len(backupContents) == 0 {
 		h.Log.Info("No backup content found, skipping")
@@ -110,7 +104,7 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 
 	sortedGroups, err := SortBackupSpecsByApplyWave(specs)
 	if err != nil {
-		return bt, fmt.Errorf("failed to sort backup content: %w", err)
+		return bt, NewBRFailedError("Backup", fmt.Sprintf("failed to sort backup content: %s", err.Error()))
 	}
 
 	// Fetch every BackupContent's resources, processing lower backupWaves first.
