@@ -87,19 +87,42 @@ clean_bundle() {
         bash "${SCRIPT_DIR}/bundle-clean.sh"
 }
 
+# Returns 0 if lifecycle-agent is installed, 1 if it is not, and 2 if the
+# cluster could not be asked. A failed lookup is never read as "not installed".
 install_exists() {
-    if oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
+    local catsrc subs
+
+    catsrc="$(oc get "catalogsource/${CATALOGSOURCE_NAME}" -n "${BUNDLE_NAMESPACE}" --ignore-not-found -o name)" || return 2
+    if [[ -n "${catsrc}" ]]; then
         return 0
     fi
-    grep -q lifecycle-agent < <(oc get subscription -n "${BUNDLE_NAMESPACE}" -o name 2>/dev/null)
+    subs="$(oc get subscription -n "${BUNDLE_NAMESPACE}" --ignore-not-found -o name)" || return 2
+    grep -q lifecycle-agent <<<"${subs}"
 }
 
 if [[ "${BUNDLE_CLEAN_BEFORE_INSTALL}" == "true" ]]; then
     clean_bundle
-elif install_exists; then
-    # A retry would clean up this install.
-    echo "ERROR: lifecycle-agent is already installed in ${BUNDLE_NAMESPACE}. Use 'make bundle-reinstall' to replace it."
-    exit 1
+else
+    # A retry would clean up an existing install, so go on only once the
+    # cluster has answered that there is none.
+    check=1
+    while true; do
+        rc=0
+        install_exists || rc=$?
+        if [[ "${rc}" == "0" ]]; then
+            echo "ERROR: lifecycle-agent is already installed in ${BUNDLE_NAMESPACE}. Use 'make bundle-reinstall' to replace it."
+            exit 1
+        elif [[ "${rc}" == "1" ]]; then
+            break
+        fi
+        if [[ "${check}" -ge "${BUNDLE_RUN_ATTEMPTS}" ]]; then
+            echo "ERROR: could not check whether lifecycle-agent is installed in ${BUNDLE_NAMESPACE}"
+            exit 1
+        fi
+        echo "Could not check for an existing install (try ${check}/${BUNDLE_RUN_ATTEMPTS}). Trying again in ${BUNDLE_RUN_RETRY_DELAY_SECONDS}s"
+        sleep "${BUNDLE_RUN_RETRY_DELAY_SECONDS}"
+        check=$((check + 1))
+    done
 fi
 
 echo "Installing lifecycle-agent bundle (INSTALL_MODE=${INSTALL_MODE}, olm=${OLM_INSTALL_MODE}, namespace=${BUNDLE_NAMESPACE})"
