@@ -44,6 +44,10 @@ entries:
       - name: lifecycle-agent.v4.19.8
         replaces: lifecycle-agent.v4.19.7
         skipRange: '>=4.18.0 <4.19.8'
+      # v4.19.9
+      - name: lifecycle-agent.v4.19.9
+        replaces: lifecycle-agent.v4.19.8
+        skipRange: '>=4.18.0 <4.19.9'
     name: stable
     package: lifecycle-agent
     schema: olm.channel
@@ -84,6 +88,10 @@ entries:
       - name: lifecycle-agent.v4.19.8
         replaces: lifecycle-agent.v4.19.7
         skipRange: '>=4.18.0 <4.19.8'
+      # v4.19.9
+      - name: lifecycle-agent.v4.19.9
+        replaces: lifecycle-agent.v4.19.8
+        skipRange: '>=4.18.0 <4.19.9'
     name: "4.19"
     package: lifecycle-agent
     schema: olm.channel
@@ -112,6 +120,9 @@ entries:
   - image: registry.redhat.io/openshift4/lifecycle-agent-operator-bundle@sha256:8a26b8e1eeaee0f6e877aef798d047c2be79d61aecd930d55a8eea82184d3e17
     schema: olm.bundle
     # v4.19.8 bundle
+  - image: registry.redhat.io/openshift4/lifecycle-agent-operator-bundle@sha256:24535d2643e99ebe7fbdea34824a4e9c7fb974066efd6d1e7b730052b86c2d54
+    schema: olm.bundle
+    # v4.19.9 bundle
   # The url for this last entry is updated by telco5g-konflux/scripts/catalog/update-catalog-template.sh automatically
   - image: placeholder.will.be.updated.by.telco5g-konflux.scripts.catalog.update-catalog-template.sh
     schema: olm.bundle
