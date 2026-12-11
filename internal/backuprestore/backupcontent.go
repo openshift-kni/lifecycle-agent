@@ -154,12 +154,11 @@ func (h *BRHandler) startBackupFromBackupContent(ctx context.Context, refs []ibu
 // name-only spec.backupContent reference must resolve to an existing BackupContent CR
 // in LCA's install namespace.
 //
-// A reference that does not resolve is collected as a terminal finding rather than
-// aborting, so the caller can report every missing reference in one pass; this is also
-// what makes a hub/spoke install-namespace mismatch loud. A non-NotFound read error is
-// returned as a transient (retryable) error alongside the CRs and findings collected so
-// far, since a missing reference already found is terminal even when a later read fails
-// transiently.
+// A reference that does not resolve is collected as a finding rather than aborting, so
+// the caller can report every missing reference in one pass; this is also what makes a
+// hub/spoke install-namespace mismatch loud. A non-NotFound read error (transient or
+// not) is returned alongside the CRs and findings collected so far, since a missing
+// reference already found must still be reported even when a later read fails.
 func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.BackupContentRef) ([]backupcontentv1.BackupContent, []Finding, error) {
 	namespace := common.OperatorNamespace()
 	result := make([]backupcontentv1.BackupContent, 0, len(refs))
@@ -168,9 +167,10 @@ func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.B
 		bc := &backupcontentv1.BackupContent{}
 		// Read through a bounded in-process retry so a momentarily unavailable API
 		// server does not fail an otherwise valid read, matching how capture already
-		// retries transient reads. NotFound is not transient, so it returns on the
-		// first attempt and is reported as a terminal finding below; a persistent
-		// transient failure surfaces as a transient error the caller classifies.
+		// retries transient reads. NotFound is not retried, so it returns on the first
+		// attempt and is reported as a finding below; any other read error (a
+		// non-transient API error, or a transient one that persists past the retry)
+		// surfaces as an error the caller classifies.
 		getErr := retryWithBackoff(ctx, func() error {
 			return h.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: namespace}, bc) //nolint:wrapcheck
 		})
@@ -181,8 +181,8 @@ func (h *BRHandler) resolveBackupContentRefs(ctx context.Context, refs []ibuv1.B
 				continue
 			}
 			// Return the findings collected so far alongside the error: a missing
-			// reference already found is a terminal finding the caller must still report
-			// even though this read failed transiently.
+			// reference already found is a finding the caller must still report even
+			// though this read failed.
 			return result, findings, fmt.Errorf("failed to get BackupContent %q in namespace %q: %w", ref.Name, namespace, getErr)
 		}
 		result = append(result, *bc)

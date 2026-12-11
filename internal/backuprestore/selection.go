@@ -29,27 +29,30 @@ import (
 // This file holds the source-independent backup-selection model and the two-layer
 // validator shared, identically, by Prep and Upgrade pre-pivot.
 //
-// Validation is split into two gated layers so Prep and Upgrade cannot diverge and
-// so every finding is terminal in both stages:
+// Validation is split into two gated layers so Prep and Upgrade share one
+// implementation and cannot diverge:
 //
 //   - Part 1 (structural spec validation) is a pure structural check over the spec.
 //     It uses API discovery to resolve and scope-check kinds but performs no object
-//     GET/LIST. Every Part 1 violation is terminal; the only non-terminal outcome is
-//     a transient discovery failure, returned as an error for the caller to classify.
+//     GET/LIST. A structural violation is reported as a finding; a discovery failure
+//     (transient or not) is returned as an error for the caller to classify.
 //   - Part 2 (live backup drill) runs ONLY when Part 1 produced zero findings. It
 //     performs the live cluster checks (namespace/object existence and the unnamed
-//     pooled LIST). Every Part 2 violation is terminal; a non-NotFound GET/LIST error
-//     is returned as a transient error.
+//     pooled LIST). A live violation is reported as a finding; a non-NotFound GET/LIST
+//     error (transient or not) is returned as an error for the caller to classify.
 //
 // The validator deliberately never references BackupContentSpec: it operates on
 // SelectionModel so the deprecated spec.oadpContent path (and any future source) can
 // reuse every rule by supplying its own adapter. The BackupContent adapter lives in
 // backupcontent_source.go.
 //
-// Severity is not stage-dependent: both stages treat every finding as terminal. The
-// only stage-specific behaviour is how the caller classifies a returned transient
-// error (Prep requeues; Upgrade pre-pivot treats a persistent transient failure as
-// terminal), which lives in the callers, not here.
+// The validator never decides terminality: it only distinguishes a finding (a definite
+// misconfiguration) from a returned error (a discovery/API failure that may or may not
+// be transient). How each is handled is stage-specific and lives in the callers: at
+// Prep any finding or error requeues (the misconfiguration can still be corrected
+// before the upgrade window); at Upgrade pre-pivot any finding or error is terminal (so
+// a persistent failure does not requeue forever and strand the node in the pre-pivot
+// window).
 
 // ResourceScope classifies a resource entry's scope. Modelling scope explicitly
 // collapses a source's namespaced/cluster-scoped (and excluded) lists into a
@@ -124,7 +127,8 @@ func (f Finding) String() string {
 	return b.String()
 }
 
-// newFinding builds a Finding (every finding is terminal in both stages).
+// newFinding builds a Finding. A finding is a definite misconfiguration; the caller
+// decides how to handle it per stage (requeue at Prep, terminal at Upgrade pre-pivot).
 func newFinding(source, field, cause string) Finding {
 	return Finding{Source: source, Field: field, Cause: cause}
 }
@@ -192,20 +196,21 @@ type resolvedModel struct {
 }
 
 // ValidateBackupSelection runs the two-layer validation shared by Prep and Upgrade
-// over the given source-independent models. Part 1 (structural spec validation,
-// terminal, no live object reads) gates Part 2 (live backup drill, terminal): Part 2
-// runs only when Part 1 produced zero findings across all models. Every returned
-// finding is terminal in both stages; a returned error is a transient discovery/API
-// failure the caller must classify by stage (requeue at Prep; terminal-if-persistent
-// at Upgrade pre-pivot).
+// over the given source-independent models. Part 1 (structural spec validation, no live
+// object reads) gates Part 2 (live backup drill): Part 2 runs only when Part 1 produced
+// zero findings across all models. The caller classifies
+// the results by stage: a returned finding is a definite misconfiguration and a returned
+// error is a discovery/API failure (transient or not). At Prep both requeue; at Upgrade
+// pre-pivot both are terminal.
 //
 // Reference resolution (every name-only source reference must resolve to an existing
 // CR) is source-specific and handled by the adapter before this runs.
 func (h *BRHandler) ValidateBackupSelection(ctx context.Context, models []SelectionModel) ([]Finding, error) {
 	// Discover the server's preferred API resources once for the whole validation. A
-	// full discovery failure is transient (retryable); a partial failure yields
-	// failedGroups and is handled per-kind by resolveRequiredGVR. Part 1 returns a
-	// transient error only for this discovery failure.
+	// full discovery failure is retried in-process when transient and then returned as
+	// an error (transient or not); a partial failure yields failedGroups and is handled
+	// per-kind by resolveRequiredGVR. Part 1 returns an error only for this discovery
+	// failure.
 	apiResourceLists, failedGroups, err := h.getServerPreferredResources(ctx)
 	if err != nil {
 		return nil, err
@@ -226,10 +231,10 @@ func (h *BRHandler) ValidateBackupSelection(ctx context.Context, models []Select
 	// Part 2: live backup drill. Runs only when Part 1 produced zero findings.
 	var live []Finding
 	for i := range models {
-		findings, transientErr := h.backupDrill(ctx, &models[i], resolved[i])
+		findings, err := h.backupDrill(ctx, &models[i], resolved[i])
 		live = append(live, findings...)
-		if transientErr != nil {
-			return live, transientErr
+		if err != nil {
+			return live, err
 		}
 	}
 	return live, nil
@@ -301,8 +306,8 @@ func validateNamespaceEntries(m *SelectionModel) []Finding {
 
 // validateIncludedNames rejects an empty object name in an included entry. An empty
 // name is a configuration error: the dynamic client rejects it locally ("name is
-// required"), which is not a NotFound and would otherwise be misclassified as a
-// transient failure and retried forever, so it is caught structurally in Part 1.
+// required") as a non-NotFound API error, so catching it structurally in Part 1 reports
+// it as a clear finding instead of a generic API error.
 func validateIncludedNames(m *SelectionModel) []Finding {
 	var findings []Finding
 	for _, e := range m.Included {
@@ -477,8 +482,8 @@ func includeSurvives(r resolvedInclude, excluded exclusionSet) bool {
 }
 
 // backupDrill runs Part 2 (live backup drill) against a single model, using the
-// Part 1 resolution results. It returns the model's terminal findings and a
-// transient error (if a live GET/LIST failed for a reason other than NotFound).
+// Part 1 resolution results. It returns the model's findings and an error (if a live
+// GET/LIST failed for a reason other than NotFound; the error may be transient or not).
 // Each scope is evaluated independently.
 func (h *BRHandler) backupDrill(ctx context.Context, m *SelectionModel, rm resolvedModel) ([]Finding, error) {
 	var findings []Finding
@@ -507,8 +512,9 @@ func (h *BRHandler) backupDrill(ctx context.Context, m *SelectionModel, rm resol
 }
 
 // drillNamespacesExist checks that every declared namespace exists (live GET),
-// returning a terminal finding per missing namespace and the subset that exists (to
-// search in the named/pool checks). A non-NotFound error is transient.
+// returning a finding per missing namespace and the subset that exists (to search in
+// the named/pool checks). A non-NotFound error (transient or not) is returned to the
+// caller for stage-specific classification.
 func (h *BRHandler) drillNamespacesExist(ctx context.Context, m *SelectionModel) ([]Finding, []string, error) {
 	var findings []Finding
 	var existing []string
@@ -555,7 +561,7 @@ func (h *BRHandler) drillScope(ctx context.Context, m *SelectionModel, scope Res
 // drillNamedIncludes checks that every surviving named include (kind+name) exists in
 // at least one of the given scopes. Excluded names (and names whose whole kind is
 // excluded) are skipped; named entries are checked independently of the unnamed pool.
-// A non-NotFound error is transient.
+// A non-NotFound error (transient or not) is returned to the caller.
 func (h *BRHandler) drillNamedIncludes(ctx context.Context, m *SelectionModel,
 	includes []resolvedInclude, excluded exclusionSet, scopes []string) ([]Finding, error) {
 
@@ -592,7 +598,8 @@ func (h *BRHandler) drillNamedIncludes(ctx context.Context, m *SelectionModel,
 // live objects across all those kinds. The pool must contain at least one object;
 // zero (including when the labelSelector matches nothing) is terminal. The count is an
 // OR across kinds: any one unnamed kind with a matching object satisfies the pool. A
-// scope with only named includes skips this rule. A non-NotFound error is transient.
+// scope with only named includes skips this rule. A non-NotFound error (transient or
+// not) is returned to the caller.
 func (h *BRHandler) drillUnnamedPool(ctx context.Context, m *SelectionModel, scope ResourceScope,
 	includes []resolvedInclude, excluded exclusionSet, scopes []string) ([]Finding, error) {
 
@@ -621,7 +628,7 @@ func (h *BRHandler) drillUnnamedPool(ctx context.Context, m *SelectionModel, sco
 	selectorString, err := labelSelectorString(m.LabelSelector)
 	if err != nil {
 		// The selector was already validated structurally in Part 1, so this is
-		// defensive; treat it as a transient error rather than a silent zero pool.
+		// defensive; return it as an error rather than silently treating the pool as empty.
 		return nil, fmt.Errorf("failed to render label selector for source %q: %w", m.SourceName, err)
 	}
 
@@ -655,8 +662,8 @@ func (h *BRHandler) drillUnnamedPool(ctx context.Context, m *SelectionModel, sco
 }
 
 // namedObjectExists reports whether a named object exists in any of the given
-// scopes. A NotFound in a scope is not an error; any other error is transient and
-// returned to the caller.
+// scopes. A NotFound in a scope is not an error; any other error (transient or not)
+// is returned to the caller.
 func (h *BRHandler) namedObjectExists(ctx context.Context, gvr schema.GroupVersionResource, scopes []string, name string) (bool, error) {
 	for _, scope := range scopes {
 		if _, err := h.getResourceWithRetry(ctx, h.resourceInterface(gvr, scope), name); err != nil {

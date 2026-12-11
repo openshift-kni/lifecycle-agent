@@ -48,9 +48,12 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-// retryableValidationError wraps a transient (non-terminal) failure encountered
-// while validating the IBU spec, so handlePrep can requeue instead of terminally
-// failing Prep. A terminal configuration error is not wrapped in this type.
+// retryableValidationError wraps a BackupContent validation failure encountered while
+// validating the IBU spec so handlePrep requeues instead of terminally failing Prep. At
+// Prep every BackupContent error requeues — a validation finding as well as a
+// discovery/API error (transient or not) — because BackupContent is re-validated
+// terminally at Upgrade pre-pivot and a misconfiguration can still be corrected before
+// then. Other IBU-spec validation errors are not wrapped in this type and fail Prep.
 type retryableValidationError struct {
 	err error
 }
@@ -457,9 +460,9 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 
 	// Validate spec.backupContent (read-only) so misconfiguration is caught during
 	// Prep, before the upgrade window. At Prep validation is non-terminal: any error — a
-	// validation finding or a transient discovery/API failure — is wrapped as retryable
-	// so Prep requeues rather than failing. BackupContent is re-validated terminally at
-	// Upgrade pre-pivot, so a misconfiguration can still be corrected before then.
+	// validation finding or a discovery/API failure — is wrapped as retryable so Prep
+	// requeues rather than failing. BackupContent is re-validated terminally at Upgrade
+	// pre-pivot, so a misconfiguration can still be corrected before then.
 	if len(ibu.Spec.BackupContent) != 0 {
 		if err := r.BackupRestore.ValidateBackupContent(ctx, ibu.Spec.BackupContent); err != nil {
 			return &retryableValidationError{err: fmt.Errorf("error validating backup content: %w", err)}
@@ -580,7 +583,7 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 
 			r.Log.Info("Validating IBU spec")
 			if err := r.validateIBUSpec(ctx, ibu); err != nil {
-				// A BackupContent validation error (a finding or a transient discovery/API
+				// A BackupContent validation error (a finding or a discovery/API
 				// failure) must requeue rather than terminally fail Prep, since
 				// BackupContent is re-validated at Upgrade pre-pivot and a misconfiguration
 				// can still be corrected before then. Surface the detail in the Prep
@@ -591,7 +594,7 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 					msg := fmt.Sprintf("Validating IBU spec, will retry: %s", err.Error())
 					r.Log.Info(msg)
 					utils.SetPrepStatusInProgress(ibu, msg)
-					return requeueWithError(fmt.Errorf("transient error validating IBU spec, will retry: %w", err))
+					return requeueWithError(fmt.Errorf("retryable error validating IBU spec, will retry: %w", err))
 				}
 				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate IBU spec: %s", err.Error()), ibu)
 			}

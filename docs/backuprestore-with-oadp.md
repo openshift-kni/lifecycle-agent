@@ -61,14 +61,17 @@ namespace** (the references carry no namespace), the same way
 is a terminal Upgrade failure before the pivot — which also makes a hub/spoke
 namespace mismatch loud.
 
-LCA validates `spec.backupContent` in two places, and the validation is **identical
-and terminal in both**. During **Prep** the referenced CRs are resolved and validated
-so misconfiguration is caught before the upgrade window; Prep reports every finding it
-can determine in a single pass rather than one per reconcile. During **Upgrade
-pre-pivot** the CRs are read again and re-validated with the same implementation,
-because the referenced CRs and the objects they select can change after Prep. Every
-finding is terminal in both stages — there are no Prep-only warnings. The only
-stage-specific behaviour is how a *transient* failure is handled (see below).
+LCA validates `spec.backupContent` in two places with the **same implementation**, so
+the two stages apply **identical rules** and cannot diverge. What differs is how the
+result is handled per stage. During **Prep** the referenced CRs are resolved and
+validated so misconfiguration is caught before the upgrade window; Prep reports every
+finding it can determine in a single pass rather than one per reconcile, and **any
+finding or error requeues Prep rather than failing it**, because a misconfiguration can
+still be corrected before the upgrade window. During **Upgrade pre-pivot** the CRs are
+read again and re-validated with the same implementation (the referenced CRs and the
+objects they select can change after Prep), and there **any finding or error is terminal**
+and aborts the upgrade before the pivot. There are no Prep-only warnings and no
+`BackupContent` annotations.
 
 ### Two gated validation layers
 
@@ -88,7 +91,7 @@ namespaced-only and cluster-only `BackupContent`s are both valid. An include
 *survives* exclusions unless they remove it: a kind-only exclusion removes the whole
 kind; a named include survives if at least one of its names is not excluded.
 
-**Part 1 (structural) — terminal in both stages:**
+**Part 1 (structural):**
 
 - A `spec.backupContent[].name` that does not resolve to an existing `BackupContent`
   in LCA's install namespace.
@@ -108,7 +111,7 @@ kind; a named include survives if at least one of its names is not excluded.
   scope whose every declared include is removed by exclusions; or no scope configured
   at all.
 
-**Part 2 (live drill) — terminal in both stages** (only runs when Part 1 is clean):
+**Part 2 (live drill)** (only runs when Part 1 is clean):
 
 - A declared namespace in `spec.namespaces` that does not exist.
 - A surviving, explicitly named included object that does not exist in any declared
@@ -121,10 +124,11 @@ kind; a named include survives if at least one of its names is not excluded.
   therefore fails this check (for the `BackupContent` path). A scope with only named
   includes skips this rule.
 
-A transient discovery or API failure during validation is not treated as a
-configuration error: Prep requeues (it does not fail), and Upgrade pre-pivot treats a
-persistent transient failure as terminal (so it does not requeue forever and leave the
-node stuck in the pre-pivot window).
+A discovery or API failure during validation (whether transient or not) is handled by
+stage, not treated as a configuration finding: Prep requeues (it does not fail), while
+Upgrade pre-pivot treats it as terminal (so it does not requeue forever and leave the
+node stuck in the pre-pivot window). In-process bounded retry still absorbs momentary
+API blips at both stages before the error surfaces.
 
 When neither `spec.backupContent` nor `spec.oadpContent` is configured, Prep completes
 and reports `no application backup configured`. When `spec.backupContent` is
