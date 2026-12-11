@@ -757,7 +757,8 @@ The manifest is written in two places:
 {
   "version": 1,
   "algorithm": "sha256",
-  "excludes": ["media.checksums.json"],
+  "excludes": ["media.checksums.json", "digests.json"],
+  "normalizations": ["oci-prefix:oci-layout"],
   "partitions": [
     { "label": "p1",             "kind": "iso",         "sha256": "<hex>" },
     { "label": "ibi-images",     "kind": "oci-layout",  "sha256": "<hex>" },
@@ -768,13 +769,20 @@ The manifest is written in two places:
 
 - **`version`** — schema version (currently `1`).
 - **`algorithm`** — hash algorithm (always `sha256`).
-- **`excludes`** — file names excluded from tree-based checksums. The checksum manifest
-  itself (`media.checksums.json`) is always excluded from the p2 hash to avoid a
-  self-referential digest. A verifier must skip these names when re-computing the tree hash.
+- **`excludes`** — file names excluded from tree-based checksums at the tree root.
+  `media.checksums.json` is excluded to avoid a self-referential digest; `digests.json` is
+  excluded because it contains the ephemeral OCI-layout directory name from `MkdirTemp`.
+  A verifier must skip these names when re-computing the tree hash.
+- **`normalizations`** — path normalization rules applied during tree-based checksums.
+  `oci-prefix:oci-layout` replaces top-level directory names matching the `oci-` prefix
+  (the random `MkdirTemp` suffix, e.g. `oci-abc123/`) with the deterministic `oci-layout/`
+  before hashing. A verifier must apply the same normalizations when re-computing the
+  tree hash.
 - **`partitions`** — ordered per-partition checksums:
   - `p1` (`iso`): SHA-256 of the customized live ISO file.
   - `ibi-images` (`oci-layout`): deterministic content checksum of the p2 directory tree
-    (file paths + content, sorted lexicographically, null-byte separated).
+    (type-tagged file paths + content, sorted lexicographically, null-byte separated,
+    with `excludes` and `normalizations` applied).
   - `cluster-config` (`config-tree`): same tree checksum for the p3 config tree
     (self-contained only; omitted for install-only media).
 
@@ -789,12 +797,17 @@ The `ibi-status` (p4) partition is **never** included in any profile.
 
 ### Verification
 
-To verify a mounted partition, re-compute the tree hash excluding the files listed in
-the `excludes` field:
+To verify a mounted partition, re-compute the tree hash using the exclusions and
+normalizations recorded in the manifest:
 
 ```
-checksumTree(mountpoint, manifest.excludes...) == manifest.partitions[i].sha256
+checksumTreeNormalized(mountpoint, normalizeFromRules(manifest.normalizations), manifest.excludes...) == manifest.partitions[i].sha256
 ```
+
+The `normalizations` field tells the verifier which path transforms to apply — currently
+only `oci-prefix:oci-layout` (replace top-level `oci-*` directory names with `oci-layout`).
+The `excludes` field lists root-level file names to skip. Both must be applied to reproduce
+the recorded checksum.
 
 ## Media signing (deferred)
 

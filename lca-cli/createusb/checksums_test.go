@@ -490,6 +490,38 @@ func TestChecksumTreeSpecialFile(t *testing.T) {
 	assert.Equal(t, checksum, checksum2, "identical trees with FIFOs must produce identical checksums")
 }
 
+// TestChecksumTreeTypeDisambiguation verifies that the type-tagged hash framing
+// produces distinct hashes for entries of different types even when the payload
+// bytes are identical. A regular file, a symlink, and a special file (FIFO) at the
+// same relative path must never collide.
+func TestChecksumTreeTypeDisambiguation(t *testing.T) {
+	// Tree A: a regular file named "entry" with content "target.txt".
+	rootFile := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootFile, "entry"), []byte("target.txt"), 0o644))
+
+	// Tree B: a symlink named "entry" pointing to "target.txt" (same bytes as file content).
+	rootLink := t.TempDir()
+	require.NoError(t, os.Symlink("target.txt", filepath.Join(rootLink, "entry")))
+
+	// Tree C: a FIFO named "entry" (different type entirely).
+	rootFIFO := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(rootFIFO, "entry"), 0o644))
+
+	hashFile, err := checksumTree(rootFile)
+	require.NoError(t, err)
+	hashLink, err := checksumTree(rootLink)
+	require.NoError(t, err)
+	hashFIFO, err := checksumTree(rootFIFO)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, hashFile, hashLink,
+		"regular file and symlink with same payload must produce different hashes")
+	assert.NotEqual(t, hashFile, hashFIFO,
+		"regular file and FIFO must produce different hashes")
+	assert.NotEqual(t, hashLink, hashFIFO,
+		"symlink and FIFO must produce different hashes")
+}
+
 // TestChecksumTreeNormalization verifies that checksumTreeNormalized normalizes
 // OCI-layout directory prefixes so two builds with different MkdirTemp suffixes
 // produce the same hash.

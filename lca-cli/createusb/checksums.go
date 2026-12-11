@@ -43,6 +43,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"github.com/sirupsen/logrus"
 )
@@ -145,20 +146,29 @@ func checksumTree(root string, excludeNames ...string) (string, error) {
 // It walks the tree in lexicographic order, hashing each non-directory entry's relative
 // path and content into a single running hash. The resulting digest is stable across
 // cosmetic filesystem-metadata differences (timestamps, ownership, inode layout) and
-// depends only on the file paths and content — the properties that matter for
-// repeatability.
+// depends only on the file paths, entry types, and content — the properties that matter
+// for repeatability.
 //
-// Each entry is framed as [path \x00 content \x00] (with a null-byte separator between
-// the relative path and the content, and a null-byte terminator after the content) so
-// that distinct tree structures produce distinct hash inputs — e.g. a file named "ab"
-// with content "cd" is never confused with a file named "a" containing "bcd".
+// Each entry is type-tagged and framed as [path \x00 TYPE_TAG \x00 content \x00]:
+//   - Regular files:  path \x00 "file"    \x00 <file-content>   \x00
+//   - Symlinks:       path \x00 "symlink" \x00 <target-path>    \x00
+//   - Device nodes:   path \x00 "dev"     \x00 <type>:<rdev>    \x00
+//   - Other specials: path \x00 "special" \x00 <type>           \x00
+//
+// The null-byte separators between path, type tag, and content ensure that distinct
+// tree structures produce distinct hash inputs — e.g. a file named "ab" with content
+// "cd" is never confused with a file named "a" containing "bcd", and a regular file
+// is never confused with a symlink targeting the same bytes, because the type tags
+// differ.
 //
 // Symlinks are hashed by their target path (not followed), so the checksum captures
 // the link structure faithfully without chasing external references.
 //
 // Non-regular, non-symlink entries (device nodes, FIFOs, sockets) are hashed by their
 // type metadata without opening them, so a tree containing special files does not block
-// or fail checksumming.
+// or fail checksumming. Device nodes additionally include the raw device number (rdev)
+// so that distinct devices of the same type (e.g. two character devices with different
+// major/minor numbers) produce distinct hashes.
 //
 // The normalizeRel parameter, if non-nil, normalizes each file's relative path before
 // hashing and sorting, so that ephemeral path components (e.g. a random MkdirTemp
@@ -218,8 +228,8 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 	for _, e := range entries {
 		// Hash the normalized relative path so two trees with identical content under
 		// different roots produce the same checksum. The path uses '/' as separator for
-		// cross-platform determinism. A null byte separates the path from the content so
-		// distinct tree structures are never ambiguous (see function doc).
+		// cross-platform determinism. A null byte separates the path from the type tag
+		// (see function doc for the full framing).
 		if _, werr := h.Write([]byte(e.normed)); werr != nil {
 			return "", fmt.Errorf("hashing path %q: %w", e.rel, werr)
 		}
@@ -229,7 +239,12 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 
 		switch {
 		case e.info.Type()&os.ModeSymlink != 0:
-			// Symlinks: hash the target path instead of following the link.
+			// Symlinks: type-tag "symlink", then hash the target path instead of
+			// following the link. The type tag ensures a symlink targeting "foo" is
+			// never confused with a regular file containing "foo".
+			if _, werr := h.Write([]byte("symlink\x00")); werr != nil {
+				return "", fmt.Errorf("writing symlink type tag for %q: %w", e.rel, werr)
+			}
 			target, lerr := os.Readlink(e.path)
 			if lerr != nil {
 				return "", fmt.Errorf("reading symlink %q: %w", e.path, lerr)
@@ -239,7 +254,10 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 			}
 
 		case e.info.Type().IsRegular():
-			// Regular files: stream content into the hash.
+			// Regular files: type-tag "file", then stream content into the hash.
+			if _, werr := h.Write([]byte("file\x00")); werr != nil {
+				return "", fmt.Errorf("writing file type tag for %q: %w", e.rel, werr)
+			}
 			f, ferr := os.Open(filepath.Clean(e.path))
 			if ferr != nil {
 				return "", fmt.Errorf("opening %q for checksum: %w", e.path, ferr)
@@ -251,13 +269,38 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 			_ = f.Close()
 
 		default:
-			// Non-regular, non-symlink entries (device nodes, FIFOs, sockets): hash their
-			// type as metadata without opening them. Opening a FIFO could block indefinitely,
-			// a socket would error, and a device may produce unexpected reads. Hashing the
-			// type ensures the checksum captures the entry's presence and kind.
-			typeStr := "type:" + e.info.Type().String()
-			if _, werr := h.Write([]byte(typeStr)); werr != nil {
-				return "", fmt.Errorf("hashing special-file type for %q: %w", e.rel, werr)
+			// Non-regular, non-symlink entries (device nodes, FIFOs, sockets): hash
+			// their type metadata without opening them. Opening a FIFO could block
+			// indefinitely, a socket would error, and a device may produce unexpected
+			// reads.
+			isDevice := e.info.Type()&(os.ModeDevice|os.ModeCharDevice) != 0
+			if isDevice {
+				// Device nodes: type-tag "dev", include type string and raw device
+				// number (rdev) so distinct devices of the same type (e.g. two char
+				// devices with different major/minor) produce distinct hashes.
+				if _, werr := h.Write([]byte("dev\x00")); werr != nil {
+					return "", fmt.Errorf("writing dev type tag for %q: %w", e.rel, werr)
+				}
+				content := e.info.Type().String()
+				fi, fierr := e.info.Info()
+				if fierr != nil {
+					return "", fmt.Errorf("stat %q for device identity: %w", e.path, fierr)
+				}
+				if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+					content += fmt.Sprintf(":%d", st.Rdev)
+				}
+				if _, werr := h.Write([]byte(content)); werr != nil {
+					return "", fmt.Errorf("hashing device type for %q: %w", e.rel, werr)
+				}
+			} else {
+				// Other special files (FIFOs, sockets): type-tag "special",
+				// hash their type string.
+				if _, werr := h.Write([]byte("special\x00")); werr != nil {
+					return "", fmt.Errorf("writing special type tag for %q: %w", e.rel, werr)
+				}
+				if _, werr := h.Write([]byte(e.info.Type().String())); werr != nil {
+					return "", fmt.Errorf("hashing special-file type for %q: %w", e.rel, werr)
+				}
 			}
 		}
 
