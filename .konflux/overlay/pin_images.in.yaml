@@ -7,7 +7,7 @@
 # Recert
 - key: recert_image
   source: quay.io/edge-infrastructure/recert:v0
-  target: quay.io/redhat-user-workloads/telco-5g-tenant/recert-4-14@sha256:25a0b5b798003dd8f9557c1b03da9ee6e110eb8fd5c8de63131a0372375d8cf8
+  target: quay.io/redhat-user-workloads/telco-5g-tenant/recert-4-14@sha256:9bbf5699a3c41a439023d6dd9f15fd97cfd8eb336fc5d4030c467d0757a6c13b
 #
 # Kube RBAC Proxy
 - key: kube_rbac
