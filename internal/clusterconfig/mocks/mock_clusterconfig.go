@@ -5,6 +5,7 @@
 //
 //	mockgen -source ../clusterconfig.go -destination mock_clusterconfig.go -write_generate_directive
 //
+
 // Package mock_clusterconfig is a generated GoMock package.
 package mock_clusterconfig
 
@@ -21,6 +22,7 @@ import (
 type MockUpgradeClusterConfigGatherer struct {
 	ctrl     *gomock.Controller
 	recorder *MockUpgradeClusterConfigGathererMockRecorder
+	isgomock struct{}
 }
 
 // MockUpgradeClusterConfigGathererMockRecorder is the mock recorder for MockUpgradeClusterConfigGatherer.

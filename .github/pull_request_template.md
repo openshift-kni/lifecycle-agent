@@ -27,7 +27,7 @@ seem obvious and the reviewer likely already knows them, it still helps
 establish the context of the change.
 -->
 
-# Issue / Requirement / Reason for change
+## Issue / Requirement / Reason for change
 
 <!---
 The reason for making this PR. Use this section to describe the issue you're
@@ -37,7 +37,7 @@ the need for a new feature. Don't describe your solution just yet, focus on the
 problem/requirement. If there's a relevant ticket, also link it here.
 -->
 
-# Solution / Feature Overview
+## Solution / Feature Overview
 
 <!---
 Use this section to give a general overview of the solution you're proposing.
@@ -45,7 +45,7 @@ Explain how it helps to solve the issue you described above. No need to go into
 code specifics.
 -->
 
-# Implementation Details
+## Implementation Details
 
 <!---
 If your change is complicated, use this section to describe the implementation
@@ -54,7 +54,7 @@ lost in a lot of diff, or when the changes are complicated. Not everything
 needs to be described, just the main points.
 -->
 
-# Other Information
+## Other Information
 
 <!---
 Any other relevant information that doesn't fit into the above sections. Extra
@@ -65,7 +65,7 @@ such as performance, security. Future follow-up work that might be needed
 
 <!---
 
-# Checklist
+## Checklist
 
 This is a personal checklist that should be applicable to most PRs. It's good
 to go over it in order to make sure you haven't missed anything. If you feel

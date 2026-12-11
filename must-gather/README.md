@@ -1,3 +1,3 @@
 # lifecycle-agent-must-gather
 
-Click [here](../docs/must-gather.md) for more
+See the [must-gather documentation](../docs/must-gather.md) for more
