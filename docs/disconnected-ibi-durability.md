@@ -18,9 +18,10 @@ partition) is documented in [create-usb.md](create-usb.md#the-self-contained-dur
 
 ```console
 <p2 root>/
-  oci-<build-id>/      # OCI image layout + signatures/ subtree
-  digests.json         # on-media digest manifest (v2+)
-  store/               # read-only containers/storage overlay store  <-- this is what prepare copies
+  oci-<build-id>/            # OCI image layout + signatures/ subtree
+  digests.json               # on-media digest manifest (v2+)
+  media.checksums.json       # per-partition checksum manifest (see create-usb.md)
+  store/                     # read-only containers/storage overlay store  <-- this is what prepare copies
 ```
 
 The store is built from the **same digest-pinned closure** recorded in `digests.json`, so it

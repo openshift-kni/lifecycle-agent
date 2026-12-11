@@ -67,7 +67,7 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	require.Len(t, parsed.Normalizations, 1)
 	assert.Equal(t, ociLayoutNormalizationRule, parsed.Normalizations[0])
 	require.Len(t, parsed.Partitions, 3)
-	assert.Equal(t, "p1", parsed.Partitions[0].Label)
+	assert.Equal(t, labelLiveISO, parsed.Partitions[0].Label)
 	assert.Equal(t, kindISO, parsed.Partitions[0].Kind)
 	assert.Equal(t, validSHA256, parsed.Partitions[0].SHA256)
 	assert.Equal(t, labelIBIImages, parsed.Partitions[1].Label)
@@ -81,7 +81,7 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 func TestChecksumManifestInstallOnlyProfile(t *testing.T) {
 	manifest := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "")
 	assert.Len(t, manifest.Partitions, 2, "install-only must record exactly p1 + p2")
-	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 }
 
@@ -90,7 +90,7 @@ func TestChecksumManifestInstallOnlyProfile(t *testing.T) {
 func TestChecksumManifestSelfContainedProfile(t *testing.T) {
 	manifest := buildChecksumManifest(ModeSelfContained, "aaa", "bbb", "ccc")
 	assert.Len(t, manifest.Partitions, 3, "self-contained must record p1 + p2 + p3")
-	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
 }
@@ -186,7 +186,11 @@ func TestChecksumTreeEmptyDir(t *testing.T) {
 }
 
 // TestRepeatability verifies that two assemblies of the same content produce identical
-// partition checksums, supporting the repeatability goal.
+// partition checksums, supporting the repeatability goal. The p2 staging trees use
+// different oci- random suffixes (as MkdirTemp would produce in real builds) and
+// checksumTreeNormalized with normalizeOCILayoutPrefix — the same code path that
+// computeAndWriteChecksums uses — to demonstrate that normalization makes the p2 hash
+// repeatable despite ephemeral directory names.
 func TestRepeatability(t *testing.T) {
 	// Simulate two builds of the same manifest: same ISO content, same p2 tree, same p3 tree.
 	isoDir := t.TempDir()
@@ -196,13 +200,16 @@ func TestRepeatability(t *testing.T) {
 	require.NoError(t, os.WriteFile(iso1, isoContent, 0o644))
 	require.NoError(t, os.WriteFile(iso2, isoContent, 0o644))
 
-	// Create identical p2 staging trees.
+	// Create identical p2 staging trees with different oci- suffixes, mirroring the
+	// real MkdirTemp pattern that computeAndWriteChecksums encounters.
 	p2a := t.TempDir()
 	p2b := t.TempDir()
-	for _, root := range []string{p2a, p2b} {
-		require.NoError(t, os.MkdirAll(filepath.Join(root, "oci", "blobs"), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(root, "oci", "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
-		require.NoError(t, os.WriteFile(filepath.Join(root, "oci", "blobs", "layer"), []byte("blob-data"), 0o644))
+	ociSuffixes := []string{"oci-abc123", "oci-xyz789"}
+	for i, root := range []string{p2a, p2b} {
+		ociDir := ociSuffixes[i]
+		require.NoError(t, os.MkdirAll(filepath.Join(root, ociDir, "blobs"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, ociDir, "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, ociDir, "blobs", "layer"), []byte("blob-data"), 0o644))
 		require.NoError(t, os.WriteFile(filepath.Join(root, "digests.json"), []byte(`{"version":3}`), 0o644))
 	}
 
@@ -213,15 +220,18 @@ func TestRepeatability(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(root, "config.yaml"), []byte("key: value"), 0o644))
 	}
 
-	// Build checksums for both "builds".
+	// Build checksums for both "builds" using the production code path:
+	// checksumTreeNormalized with normalizeOCILayoutPrefix and the documented excludes.
 	isoC1, err := checksumFile(iso1)
 	require.NoError(t, err)
 	isoC2, err := checksumFile(iso2)
 	require.NoError(t, err)
 
-	p2C1, err := checksumTree(p2a)
+	p2C1, err := checksumTreeNormalized(p2a, normalizeOCILayoutPrefix,
+		checksumManifestFileName, digestManifestFileName)
 	require.NoError(t, err)
-	p2C2, err := checksumTree(p2b)
+	p2C2, err := checksumTreeNormalized(p2b, normalizeOCILayoutPrefix,
+		checksumManifestFileName, digestManifestFileName)
 	require.NoError(t, err)
 
 	p3C1, err := checksumTree(p3a)
@@ -230,7 +240,7 @@ func TestRepeatability(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, isoC1, isoC2, "ISO checksums must be identical for identical content")
-	assert.Equal(t, p2C1, p2C2, "p2 checksums must be identical for identical trees")
+	assert.Equal(t, p2C1, p2C2, "p2 checksums must be identical despite different oci- suffixes")
 	assert.Equal(t, p3C1, p3C2, "p3 checksums must be identical for identical trees")
 
 	m1 := buildChecksumManifest(ModeSelfContained, isoC1, p2C1, p3C1)
@@ -273,7 +283,7 @@ func TestComputeAndWriteChecksumsInstallOnly(t *testing.T) {
 	assert.Equal(t, checksumManifestVersion, onMedia.Version)
 	assert.Equal(t, checksumAlgorithm, onMedia.Algorithm)
 	assert.Len(t, onMedia.Partitions, 2, "install-only: p1 + p2 only")
-	assert.Equal(t, "p1", onMedia.Partitions[0].Label)
+	assert.Equal(t, labelLiveISO, onMedia.Partitions[0].Label)
 	assert.Equal(t, kindISO, onMedia.Partitions[0].Kind)
 	assert.Equal(t, labelIBIImages, onMedia.Partitions[1].Label)
 	assert.Equal(t, kindOCILayout, onMedia.Partitions[1].Kind)
@@ -318,7 +328,7 @@ func TestComputeAndWriteChecksumsSelfContained(t *testing.T) {
 	var manifest ChecksumManifest
 	require.NoError(t, json.Unmarshal(onMediaData, &manifest))
 	assert.Len(t, manifest.Partitions, 3, "self-contained: p1 + p2 + p3")
-	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
 	assert.Equal(t, kindConfigTree, manifest.Partitions[2].Kind)

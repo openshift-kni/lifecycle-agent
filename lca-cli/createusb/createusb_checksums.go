@@ -81,6 +81,11 @@ const (
 	kindConfigTree = "config-tree"
 )
 
+// labelLiveISO is the checksum-manifest label for the p1 (live ISO) partition.
+// The on-disk filesystem label is the ISO's own volume label (set in the ISO builder).
+// This constant parallels labelIBIImages and labelClusterConfig for the checksum manifest.
+const labelLiveISO = "p1"
+
 // ChecksumManifest is the versioned per-partition checksum manifest for media integrity
 // and build repeatability. It records one entry per immutable partition; the writable
 // ibi-status (p4) partition is deliberately excluded.
@@ -340,7 +345,7 @@ func normalizeOCILayoutPrefix(rel string) string {
 // repeatability goal.
 func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum string) *ChecksumManifest {
 	partitions := []PartitionChecksum{
-		{Label: "p1", Kind: kindISO, SHA256: isoChecksum},
+		{Label: labelLiveISO, Kind: kindISO, SHA256: isoChecksum},
 		{Label: labelIBIImages, Kind: kindOCILayout, SHA256: p2Checksum},
 	}
 	if mode == ModeSelfContained && p3Checksum != "" {
