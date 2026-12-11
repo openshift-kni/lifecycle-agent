@@ -6,6 +6,15 @@ tracker:
             repos:
                 - fullsend-ai/fullsend
                 - fullsend-ai/agents
+agents:
+    - name: code
+      harness:
+        env:
+            runner: {GITHUB_SIGNED_COMMITS: "true"}
+    - name: fix
+      harness:
+        env:
+            runner: {GITHUB_SIGNED_COMMITS: "true"}
 inference:
     project: it-gcp-adlc-user-telco
     wif_provider: projects/32792614780/locations/global/workloadIdentityPools/fullsend-inference/providers/gh-openshift-kni-lifecycle-agent

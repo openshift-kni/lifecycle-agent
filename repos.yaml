@@ -11,6 +11,15 @@ github:
     repos:
         - name: openshift-kni/lifecycle-agent
           config:
+            agents:
+                - name: code
+                  harness:
+                      env:
+                          runner: { GITHUB_SIGNED_COMMITS: "true" }
+                - name: fix
+                  harness:
+                      env:
+                          runner: { GITHUB_SIGNED_COMMITS: "true" }
             tracker:
                 github:
                     allowed_targets:
