@@ -33,7 +33,7 @@ import (
 // expected JSON schema and round-trips (marshal/unmarshal) with version and all fields
 // intact.
 func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
-	manifest := buildChecksumManifest(ModeSelfContained, validSHA256, validSHA256, validSHA256)
+	manifest := buildChecksumManifest(ModeSelfContained, validSHA256, validSHA256, validSHA256, validSHA256)
 
 	data, err := marshalChecksumManifest(manifest)
 	require.NoError(t, err)
@@ -50,8 +50,11 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	assert.Equal(t, digestManifestFileName, excludes[1])
 	normalizations, nOk := raw["normalizations"].([]interface{})
 	require.True(t, nOk, "normalizations must be an array")
-	assert.Len(t, normalizations, 1)
+	assert.Len(t, normalizations, 2, "must include both oci-prefix and content normalization rules")
 	assert.Equal(t, ociLayoutNormalizationRule, normalizations[0])
+	assert.Equal(t, digestManifestNormRule, normalizations[1])
+	// Verify digest_manifest_sha256 is present.
+	assert.Equal(t, validSHA256, raw["digest_manifest_sha256"])
 	parts, ok := raw["partitions"].([]interface{})
 	require.True(t, ok, "partitions must be an array")
 	assert.Len(t, parts, 3)
@@ -64,10 +67,12 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	require.Len(t, parsed.Excludes, 2)
 	assert.Equal(t, checksumManifestFileName, parsed.Excludes[0])
 	assert.Equal(t, digestManifestFileName, parsed.Excludes[1])
-	require.Len(t, parsed.Normalizations, 1)
+	require.Len(t, parsed.Normalizations, 2)
 	assert.Equal(t, ociLayoutNormalizationRule, parsed.Normalizations[0])
+	assert.Equal(t, digestManifestNormRule, parsed.Normalizations[1])
+	assert.Equal(t, validSHA256, parsed.DigestManifestSHA256)
 	require.Len(t, parsed.Partitions, 3)
-	assert.Equal(t, labelLiveISO, parsed.Partitions[0].Label)
+	assert.Equal(t, checksumLabelP1, parsed.Partitions[0].Label)
 	assert.Equal(t, kindISO, parsed.Partitions[0].Kind)
 	assert.Equal(t, validSHA256, parsed.Partitions[0].SHA256)
 	assert.Equal(t, labelIBIImages, parsed.Partitions[1].Label)
@@ -79,18 +84,18 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 // TestChecksumManifestInstallOnlyProfile verifies that install-only media records only
 // p1 + p2 and never includes p3 (cluster-config).
 func TestChecksumManifestInstallOnlyProfile(t *testing.T) {
-	manifest := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "")
+	manifest := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "", "")
 	assert.Len(t, manifest.Partitions, 2, "install-only must record exactly p1 + p2")
-	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
+	assert.Equal(t, checksumLabelP1, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 }
 
 // TestChecksumManifestSelfContainedProfile verifies that self-contained media records
 // p1 + p2 + p3.
 func TestChecksumManifestSelfContainedProfile(t *testing.T) {
-	manifest := buildChecksumManifest(ModeSelfContained, "aaa", "bbb", "ccc")
+	manifest := buildChecksumManifest(ModeSelfContained, "aaa", "bbb", "ccc", "")
 	assert.Len(t, manifest.Partitions, 3, "self-contained must record p1 + p2 + p3")
-	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
+	assert.Equal(t, checksumLabelP1, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
 }
@@ -99,7 +104,7 @@ func TestChecksumManifestSelfContainedProfile(t *testing.T) {
 // the checksum manifest for any profile.
 func TestP4NeverIncluded(t *testing.T) {
 	for _, mode := range []Mode{ModeInstallOnly, ModeSelfContained} {
-		manifest := buildChecksumManifest(mode, "aaa", "bbb", "ccc")
+		manifest := buildChecksumManifest(mode, "aaa", "bbb", "ccc", "")
 		for _, p := range manifest.Partitions {
 			assert.NotEqual(t, labelIBIStatus, p.Label,
 				"ibi-status (p4) must never be included in the checksum manifest (mode=%s)", mode)
@@ -243,8 +248,8 @@ func TestRepeatability(t *testing.T) {
 	assert.Equal(t, p2C1, p2C2, "p2 checksums must be identical despite different oci- suffixes")
 	assert.Equal(t, p3C1, p3C2, "p3 checksums must be identical for identical trees")
 
-	m1 := buildChecksumManifest(ModeSelfContained, isoC1, p2C1, p3C1)
-	m2 := buildChecksumManifest(ModeSelfContained, isoC2, p2C2, p3C2)
+	m1 := buildChecksumManifest(ModeSelfContained, isoC1, p2C1, p3C1, "")
+	m2 := buildChecksumManifest(ModeSelfContained, isoC2, p2C2, p3C2, "")
 
 	data1, err := marshalChecksumManifest(m1)
 	require.NoError(t, err)
@@ -283,10 +288,12 @@ func TestComputeAndWriteChecksumsInstallOnly(t *testing.T) {
 	assert.Equal(t, checksumManifestVersion, onMedia.Version)
 	assert.Equal(t, checksumAlgorithm, onMedia.Algorithm)
 	assert.Len(t, onMedia.Partitions, 2, "install-only: p1 + p2 only")
-	assert.Equal(t, labelLiveISO, onMedia.Partitions[0].Label)
+	assert.Equal(t, checksumLabelP1, onMedia.Partitions[0].Label)
 	assert.Equal(t, kindISO, onMedia.Partitions[0].Kind)
 	assert.Equal(t, labelIBIImages, onMedia.Partitions[1].Label)
 	assert.Equal(t, kindOCILayout, onMedia.Partitions[1].Kind)
+	// digests.json checksum should be present since digests.json exists.
+	assert.NotEmpty(t, onMedia.DigestManifestSHA256, "digest manifest checksum should be set")
 
 	// Verify beside-output copy.
 	besidePath := outputPath + checksumManifestSuffix
@@ -328,7 +335,7 @@ func TestComputeAndWriteChecksumsSelfContained(t *testing.T) {
 	var manifest ChecksumManifest
 	require.NoError(t, json.Unmarshal(onMediaData, &manifest))
 	assert.Len(t, manifest.Partitions, 3, "self-contained: p1 + p2 + p3")
-	assert.Equal(t, labelLiveISO, manifest.Partitions[0].Label)
+	assert.Equal(t, checksumLabelP1, manifest.Partitions[0].Label)
 	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
 	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
 	assert.Equal(t, kindConfigTree, manifest.Partitions[2].Kind)
@@ -342,7 +349,7 @@ func TestComputeAndWriteChecksumsSelfContained(t *testing.T) {
 // TestChecksumManifestDeterministicJSON verifies that the same ChecksumManifest always
 // produces byte-identical JSON, supporting comparison of two builds.
 func TestChecksumManifestDeterministicJSON(t *testing.T) {
-	m := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "")
+	m := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "", "")
 
 	data1, err := marshalChecksumManifest(m)
 	require.NoError(t, err)
@@ -431,7 +438,7 @@ func TestVerificationRoundTrip(t *testing.T) {
 	require.Len(t, manifest.Excludes, 2, "manifest must document its exclusions")
 	assert.Equal(t, checksumManifestFileName, manifest.Excludes[0])
 	assert.Equal(t, digestManifestFileName, manifest.Excludes[1])
-	require.Len(t, manifest.Normalizations, 1, "manifest must document its normalizations")
+	require.GreaterOrEqual(t, len(manifest.Normalizations), 1, "manifest must document its normalizations")
 	assert.Equal(t, ociLayoutNormalizationRule, manifest.Normalizations[0])
 
 	// A verifier re-computes the p2 tree hash using the documented exclusions and
@@ -444,6 +451,14 @@ func TestVerificationRoundTrip(t *testing.T) {
 	require.Len(t, manifest.Partitions, 2)
 	assert.Equal(t, manifest.Partitions[1].SHA256, verifierP2,
 		"verifier re-computation of p2 must match the recorded hash")
+
+	// Verify the separate digest manifest checksum is present and correct.
+	assert.NotEmpty(t, manifest.DigestManifestSHA256, "digest manifest checksum must be present")
+	// A verifier can reproduce the checksum by normalizing ociLayoutPath.
+	verifierDigests, verr := checksumDigestManifest(stagingRoot)
+	require.NoError(t, verr)
+	assert.Equal(t, manifest.DigestManifestSHA256, verifierDigests,
+		"verifier re-computation of digests.json checksum must match the recorded value")
 }
 
 // TestChecksumTreeRootOnlyExclude verifies that excludeNames only excludes files at
@@ -586,4 +601,87 @@ func TestNormalizeOCILayoutPrefix(t *testing.T) {
 			assert.Equal(t, tt.expected, normalizeOCILayoutPrefix(tt.input))
 		})
 	}
+}
+
+// TestChecksumTreeNULByteInContent verifies that the per-file content hashing
+// prevents structural collisions when file content contains NUL bytes. Without
+// per-file hashing, two different trees could produce identical hash streams if
+// file content contained NUL bytes that looked like entry boundaries.
+func TestChecksumTreeNULByteInContent(t *testing.T) {
+	// Tree A: file "a" with content that includes NUL bytes and looks like another entry.
+	rootA := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootA, "a"),
+		[]byte("X\x00b\x00file\x00YZ"), 0o644))
+
+	// Tree B: file "a" with short content and file "b" with content "YZ".
+	rootB := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootB, "a"), []byte("X"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(rootB, "b"), []byte("YZ"), 0o644))
+
+	hashA, err := checksumTree(rootA)
+	require.NoError(t, err)
+	hashB, err := checksumTree(rootB)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, hashA, hashB,
+		"trees with NUL-containing content must produce distinct hashes (per-file hashing prevents structural collisions)")
+}
+
+// TestChecksumDigestManifest verifies that checksumDigestManifest normalizes the
+// ociLayoutPath field and produces a deterministic hash.
+func TestChecksumDigestManifest(t *testing.T) {
+	// Two staging roots with different oci- directory names in digests.json.
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root1, "digests.json"),
+		[]byte(`{"version":3,"ociLayoutPath":"oci-abc123","images":[]}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "digests.json"),
+		[]byte(`{"version":3,"ociLayoutPath":"oci-xyz789","images":[]}`), 0o644))
+
+	hash1, err := checksumDigestManifest(root1)
+	require.NoError(t, err)
+	assert.NotEmpty(t, hash1)
+
+	hash2, err := checksumDigestManifest(root2)
+	require.NoError(t, err)
+	assert.NotEmpty(t, hash2)
+
+	assert.Equal(t, hash1, hash2,
+		"normalized digests.json checksums must be identical despite different ociLayoutPath values")
+
+	// Absent digests.json returns empty string without error.
+	emptyRoot := t.TempDir()
+	hash3, err := checksumDigestManifest(emptyRoot)
+	require.NoError(t, err)
+	assert.Empty(t, hash3, "absent digests.json must return empty checksum")
+
+	// Different non-layout content must produce different hashes.
+	root3 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root3, "digests.json"),
+		[]byte(`{"version":4,"ociLayoutPath":"oci-abc123","images":[]}`), 0o644))
+	hash4, err := checksumDigestManifest(root3)
+	require.NoError(t, err)
+	assert.NotEqual(t, hash1, hash4,
+		"different digests.json content must produce different normalized checksums")
+}
+
+// TestChecksumDigestManifestAlreadyNormalized verifies that a digests.json with
+// ociLayoutPath already set to the normalized value produces a deterministic hash.
+func TestChecksumDigestManifestAlreadyNormalized(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "digests.json"),
+		[]byte(`{"version":3,"ociLayoutPath":"oci-layout","images":[]}`), 0o644))
+
+	hash, err := checksumDigestManifest(root)
+	require.NoError(t, err)
+	assert.NotEmpty(t, hash)
+
+	// Same content in another root produces the same hash.
+	root2 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "digests.json"),
+		[]byte(`{"version":3,"ociLayoutPath":"oci-layout","images":[]}`), 0o644))
+
+	hash2, err := checksumDigestManifest(root2)
+	require.NoError(t, err)
+	assert.Equal(t, hash, hash2)
 }

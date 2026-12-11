@@ -758,7 +758,8 @@ The manifest is written in two places:
   "version": 1,
   "algorithm": "sha256",
   "excludes": ["media.checksums.json", "digests.json"],
-  "normalizations": ["oci-prefix:oci-layout"],
+  "normalizations": ["oci-prefix:oci-layout", "content:digests-json:oci-layout-path"],
+  "digest_manifest_sha256": "<hex>",
   "partitions": [
     { "label": "p1",             "kind": "iso",         "sha256": "<hex>" },
     { "label": "ibi-images",     "kind": "oci-layout",  "sha256": "<hex>" },
@@ -769,22 +770,61 @@ The manifest is written in two places:
 
 - **`version`** — schema version (currently `1`).
 - **`algorithm`** — hash algorithm (always `sha256`).
-- **`excludes`** — file names excluded from tree-based checksums at the tree root.
-  `media.checksums.json` is excluded to avoid a self-referential digest; `digests.json` is
-  excluded because it contains the ephemeral OCI-layout directory name from `MkdirTemp`.
-  A verifier must skip these names when re-computing the tree hash.
-- **`normalizations`** — path normalization rules applied during tree-based checksums.
-  `oci-prefix:oci-layout` replaces top-level directory names matching the `oci-` prefix
-  (the random `MkdirTemp` suffix, e.g. `oci-abc123/`) with the deterministic `oci-layout/`
-  before hashing. A verifier must apply the same normalizations when re-computing the
-  tree hash.
+- **`excludes`** — file names excluded from all tree-based checksums at the tree root.
+  These rules are applied uniformly to every tree-based partition checksum (`ibi-images`
+  and `cluster-config`). `media.checksums.json` is excluded to avoid a self-referential
+  digest; `digests.json` is excluded from tree checksums because it contains the ephemeral
+  OCI-layout directory name from `MkdirTemp` — its integrity is covered separately by the
+  `digest_manifest_sha256` field (see below). A verifier must skip these names when
+  re-computing any tree hash.
+- **`normalizations`** — transformation rules applied during checksum computation, listed
+  so a verifier can reproduce the hash. These rules are applied uniformly to all tree-based
+  partition checksums:
+  - `oci-prefix:oci-layout` — replaces top-level directory names matching the `oci-`
+    prefix (the random `MkdirTemp` suffix, e.g. `oci-abc123/`) with the deterministic
+    `oci-layout/` before hashing.
+  - `content:digests-json:oci-layout-path` — (for `digest_manifest_sha256` only) replaces
+    the `ociLayoutPath` JSON field value in `digests.json` with `oci-layout` before
+    hashing.
+- **`digest_manifest_sha256`** — SHA-256 of the on-media `digests.json` after content
+  normalization (replacing the ephemeral `ociLayoutPath` value with `oci-layout`). This
+  provides integrity coverage for the central digest manifest despite its exclusion from
+  the partition tree hash. A verifier normalizes the `ociLayoutPath` JSON field to
+  `oci-layout`, re-serializes with sorted keys, and hashes the result.
 - **`partitions`** — ordered per-partition checksums:
   - `p1` (`iso`): SHA-256 of the customized live ISO file.
-  - `ibi-images` (`oci-layout`): deterministic content checksum of the p2 directory tree
-    (type-tagged file paths + content, sorted lexicographically, null-byte separated,
-    with `excludes` and `normalizations` applied).
-  - `cluster-config` (`config-tree`): same tree checksum for the p3 config tree
-    (self-contained only; omitted for install-only media).
+  - `ibi-images` (`oci-layout`): deterministic content checksum of the p2 directory tree.
+    Uses per-file content hashing (Merkle-style): each file's content is hashed individually,
+    and the tree hash combines sorted `(path, type_tag, content_digest)` tuples. This
+    eliminates structural ambiguity from NUL bytes in binary file content. The `excludes`
+    and `normalizations` rules are applied.
+  - `cluster-config` (`config-tree`): same tree checksum algorithm for the p3 config tree
+    (self-contained only; omitted for install-only media). The same `excludes` and
+    `normalizations` rules are applied for consistency, even when they are no-ops for p3.
+
+### Tree hash algorithm
+
+The tree checksum uses per-file content hashing to avoid structural ambiguity. For each
+non-directory entry (sorted by normalized path), a per-file SHA-256 is computed and
+included in the running tree hash as a fixed-length hex string:
+
+```
+tree_hash = sha256(
+  for each entry sorted by normalized_path:
+    normalized_path \x00 TYPE_TAG \x00 hex(sha256(content)) \x00
+)
+```
+
+Entry types and their content:
+- **Regular files** (`file`): `sha256(file_content)`
+- **Symlinks** (`symlink`): `sha256(target_path)`
+- **Device nodes** (`dev`): `sha256(type_string:rdev)`
+- **Other special files** (`special`): `sha256(type_string)`
+
+Directories are not represented in the hash stream — the checksum captures only file
+content and structure. Empty directories and directory-only differences do not affect the
+checksum. This is intentional: the repeatability and integrity guarantees depend on file
+content, not directory metadata.
 
 ### Partition sets by profile
 
@@ -805,9 +845,16 @@ checksumTreeNormalized(mountpoint, normalizeFromRules(manifest.normalizations), 
 ```
 
 The `normalizations` field tells the verifier which path transforms to apply — currently
-only `oci-prefix:oci-layout` (replace top-level `oci-*` directory names with `oci-layout`).
+`oci-prefix:oci-layout` (replace top-level `oci-*` directory names with `oci-layout`).
 The `excludes` field lists root-level file names to skip. Both must be applied to reproduce
 the recorded checksum.
+
+To verify `digests.json` separately, normalize its `ociLayoutPath` JSON field to
+`oci-layout`, re-serialize with sorted keys, and compare:
+
+```
+sha256(normalizeDigestManifest(readFile("digests.json"))) == manifest.digest_manifest_sha256
+```
 
 ## Media signing (deferred)
 

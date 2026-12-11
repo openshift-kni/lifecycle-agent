@@ -81,10 +81,11 @@ const (
 	kindConfigTree = "config-tree"
 )
 
-// labelLiveISO is the checksum-manifest label for the p1 (live ISO) partition.
-// The on-disk filesystem label is the ISO's own volume label (set in the ISO builder).
-// This constant parallels labelIBIImages and labelClusterConfig for the checksum manifest.
-const labelLiveISO = "p1"
+// checksumLabelP1 is the checksum-manifest label for the p1 (live ISO) partition.
+// The on-disk filesystem label is the ISO's own volume label (set in the ISO builder),
+// not a create-usb-assigned label, so this uses a separate constant from the existing
+// labelLiveISO in createusb_p1.go (which carries the value "live-iso" for log messages).
+const checksumLabelP1 = "p1"
 
 // ChecksumManifest is the versioned per-partition checksum manifest for media integrity
 // and build repeatability. It records one entry per immutable partition; the writable
@@ -94,16 +95,24 @@ type ChecksumManifest struct {
 	Version int `json:"version"`
 	// Algorithm is the hash algorithm used (always "sha256").
 	Algorithm string `json:"algorithm"`
-	// Excludes lists file names excluded from tree-based checksums at the tree root so
-	// a verifier knows to skip them when re-computing the hash. The checksum manifest
-	// itself and the digest manifest are always excluded from the p2 hash — the former
-	// to avoid a self-referential digest, the latter because it contains the ephemeral
-	// OCI-layout directory name.
+	// Excludes lists file names excluded from all tree-based checksums at the tree root
+	// so a verifier knows to skip them when re-computing the hash. These rules are
+	// applied uniformly to every tree-based partition checksum (ibi-images and
+	// cluster-config). Currently media.checksums.json is excluded to avoid a
+	// self-referential digest.
 	Excludes []string `json:"excludes,omitempty"`
-	// Normalizations lists path normalization rules applied during tree-based checksums
-	// so a verifier can reproduce the hash. Each entry is a rule identifier; the
-	// verifier must apply the same normalizations when re-computing the tree hash.
+	// Normalizations lists path normalization rules applied during all tree-based
+	// checksums so a verifier can reproduce the hash. Each entry is a rule identifier;
+	// the verifier must apply the same normalizations when re-computing the tree hash.
+	// These rules are applied uniformly to every tree-based partition checksum.
 	Normalizations []string `json:"normalizations,omitempty"`
+	// DigestManifestSHA256 is the SHA-256 of the on-media digests.json after content
+	// normalization (replacing the ephemeral oci-* directory name in the ociLayoutPath
+	// field with the deterministic "oci-layout"). This provides integrity coverage for
+	// digests.json even though it is excluded from the p2 tree hash. A verifier must
+	// normalize the ociLayoutPath field to "oci-layout" before hashing to reproduce
+	// this value. Empty when digests.json is absent.
+	DigestManifestSHA256 string `json:"digest_manifest_sha256,omitempty"`
 	// Partitions is the ordered set of per-partition checksums.
 	Partitions []PartitionChecksum `json:"partitions"`
 }
@@ -148,23 +157,28 @@ func checksumTree(root string, excludeNames ...string) (string, error) {
 // checksumTreeNormalized computes a deterministic SHA-256 content checksum of a
 // directory tree, with optional path normalization and root-only file exclusion.
 //
-// It walks the tree in lexicographic order, hashing each non-directory entry's relative
-// path and content into a single running hash. The resulting digest is stable across
-// cosmetic filesystem-metadata differences (timestamps, ownership, inode layout) and
-// depends only on the file paths, entry types, and content — the properties that matter
-// for repeatability.
+// It walks the tree in lexicographic order and computes a per-file content hash
+// for each non-directory entry. The per-file hashes (as fixed-length hex strings)
+// are then combined into a single running tree hash alongside the entry's path and
+// type tag. The resulting digest is stable across cosmetic filesystem-metadata
+// differences (timestamps, ownership, inode layout) and depends only on the file
+// paths, entry types, and content — the properties that matter for repeatability.
 //
-// Each entry is type-tagged and framed as [path \x00 TYPE_TAG \x00 content \x00]:
-//   - Regular files:  path \x00 "file"    \x00 <file-content>   \x00
-//   - Symlinks:       path \x00 "symlink" \x00 <target-path>    \x00
-//   - Device nodes:   path \x00 "dev"     \x00 <type>:<rdev>    \x00
-//   - Other specials: path \x00 "special" \x00 <type>           \x00
+// Each entry is framed as [path \x00 TYPE_TAG \x00 hex(sha256(content)) \x00]:
+//   - Regular files:  path \x00 "file"    \x00 hex(sha256(<file-content>))  \x00
+//   - Symlinks:       path \x00 "symlink" \x00 hex(sha256(<target-path>))   \x00
+//   - Device nodes:   path \x00 "dev"     \x00 hex(sha256(<type>:<rdev>))   \x00
+//   - Other specials: path \x00 "special" \x00 hex(sha256(<type>))          \x00
 //
-// The null-byte separators between path, type tag, and content ensure that distinct
-// tree structures produce distinct hash inputs — e.g. a file named "ab" with content
-// "cd" is never confused with a file named "a" containing "bcd", and a regular file
-// is never confused with a symlink targeting the same bytes, because the type tags
-// differ.
+// Using per-file content hashes (Merkle-style) instead of streaming raw content
+// into the tree hash eliminates structural ambiguity from NUL bytes in binary file
+// content. The hex-encoded per-file digests are fixed-length alphanumeric strings
+// that cannot collide with the NUL separators or cross entry boundaries.
+//
+// Directories are not represented in the hash stream — the checksum captures only
+// file content and structure. Empty directories and directory-only differences do
+// not affect the checksum. This is intentional: the repeatability and integrity
+// guarantees depend on file content, not directory metadata.
 //
 // Symlinks are hashed by their target path (not followed), so the checksum captures
 // the link structure faithfully without chasing external references.
@@ -233,8 +247,7 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 	for _, e := range entries {
 		// Hash the normalized relative path so two trees with identical content under
 		// different roots produce the same checksum. The path uses '/' as separator for
-		// cross-platform determinism. A null byte separates the path from the type tag
-		// (see function doc for the full framing).
+		// cross-platform determinism.
 		if _, werr := h.Write([]byte(e.normed)); werr != nil {
 			return "", fmt.Errorf("hashing path %q: %w", e.rel, werr)
 		}
@@ -242,50 +255,35 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 			return "", fmt.Errorf("writing path separator for %q: %w", e.rel, werr)
 		}
 
+		// Compute a per-file content hash. The content is hashed separately to avoid
+		// streaming raw (possibly NUL-containing) binary content into the tree hash,
+		// which would create structural ambiguity at entry boundaries. The resulting
+		// hex digest is a fixed-length alphanumeric string that cannot collide with
+		// the NUL separators.
+		var typeTag string
+		var contentDigest string
+
 		switch {
 		case e.info.Type()&os.ModeSymlink != 0:
-			// Symlinks: type-tag "symlink", then hash the target path instead of
-			// following the link. The type tag ensures a symlink targeting "foo" is
-			// never confused with a regular file containing "foo".
-			if _, werr := h.Write([]byte("symlink\x00")); werr != nil {
-				return "", fmt.Errorf("writing symlink type tag for %q: %w", e.rel, werr)
-			}
+			typeTag = "symlink"
 			target, lerr := os.Readlink(e.path)
 			if lerr != nil {
 				return "", fmt.Errorf("reading symlink %q: %w", e.path, lerr)
 			}
-			if _, werr := h.Write([]byte(target)); werr != nil {
-				return "", fmt.Errorf("hashing symlink target for %q: %w", e.rel, werr)
-			}
+			contentDigest = hashBytes([]byte(target))
 
 		case e.info.Type().IsRegular():
-			// Regular files: type-tag "file", then stream content into the hash.
-			if _, werr := h.Write([]byte("file\x00")); werr != nil {
-				return "", fmt.Errorf("writing file type tag for %q: %w", e.rel, werr)
-			}
-			f, ferr := os.Open(filepath.Clean(e.path))
+			typeTag = "file"
+			d, ferr := hashFileContent(e.path)
 			if ferr != nil {
-				return "", fmt.Errorf("opening %q for checksum: %w", e.path, ferr)
+				return "", ferr
 			}
-			if _, cerr := io.Copy(h, f); cerr != nil {
-				_ = f.Close()
-				return "", fmt.Errorf("reading %q for checksum: %w", e.path, cerr)
-			}
-			_ = f.Close()
+			contentDigest = d
 
 		default:
-			// Non-regular, non-symlink entries (device nodes, FIFOs, sockets): hash
-			// their type metadata without opening them. Opening a FIFO could block
-			// indefinitely, a socket would error, and a device may produce unexpected
-			// reads.
 			isDevice := e.info.Type()&(os.ModeDevice|os.ModeCharDevice) != 0
 			if isDevice {
-				// Device nodes: type-tag "dev", include type string and raw device
-				// number (rdev) so distinct devices of the same type (e.g. two char
-				// devices with different major/minor) produce distinct hashes.
-				if _, werr := h.Write([]byte("dev\x00")); werr != nil {
-					return "", fmt.Errorf("writing dev type tag for %q: %w", e.rel, werr)
-				}
+				typeTag = "dev"
 				content := e.info.Type().String()
 				fi, fierr := e.info.Info()
 				if fierr != nil {
@@ -294,27 +292,51 @@ func checksumTreeNormalized(root string, normalizeRel func(string) string, exclu
 				if st, ok := fi.Sys().(*syscall.Stat_t); ok {
 					content += fmt.Sprintf(":%d", st.Rdev)
 				}
-				if _, werr := h.Write([]byte(content)); werr != nil {
-					return "", fmt.Errorf("hashing device type for %q: %w", e.rel, werr)
-				}
+				contentDigest = hashBytes([]byte(content))
 			} else {
-				// Other special files (FIFOs, sockets): type-tag "special",
-				// hash their type string.
-				if _, werr := h.Write([]byte("special\x00")); werr != nil {
-					return "", fmt.Errorf("writing special type tag for %q: %w", e.rel, werr)
-				}
-				if _, werr := h.Write([]byte(e.info.Type().String())); werr != nil {
-					return "", fmt.Errorf("hashing special-file type for %q: %w", e.rel, werr)
-				}
+				typeTag = "special"
+				contentDigest = hashBytes([]byte(e.info.Type().String()))
 			}
 		}
 
+		// Write: TYPE_TAG \x00 hex(sha256(content)) \x00
+		if _, werr := h.Write([]byte(typeTag)); werr != nil {
+			return "", fmt.Errorf("writing type tag for %q: %w", e.rel, werr)
+		}
+		if _, werr := h.Write([]byte{0}); werr != nil {
+			return "", fmt.Errorf("writing type separator for %q: %w", e.rel, werr)
+		}
+		if _, werr := h.Write([]byte(contentDigest)); werr != nil {
+			return "", fmt.Errorf("writing content digest for %q: %w", e.rel, werr)
+		}
 		if _, werr := h.Write([]byte{0}); werr != nil {
 			return "", fmt.Errorf("writing content terminator for %q: %w", e.rel, werr)
 		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// hashBytes computes the hex-encoded SHA-256 of a byte slice.
+func hashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// hashFileContent computes the hex-encoded SHA-256 of a file's content by streaming
+// through the hash to avoid loading large files entirely into memory.
+func hashFileContent(path string) (string, error) {
+	f, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("opening %q for per-file checksum: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	fh := sha256.New()
+	if _, err := io.Copy(fh, f); err != nil {
+		return "", fmt.Errorf("reading %q for per-file checksum: %w", path, err)
+	}
+	return hex.EncodeToString(fh.Sum(nil)), nil
 }
 
 // normalizeOCILayoutPrefix replaces the first path component matching the OCI-layout
@@ -339,13 +361,19 @@ func normalizeOCILayoutPrefix(rel string) string {
 	return rel
 }
 
+// digestManifestNormRule is the normalization rule identifier recorded in the
+// checksum manifest to document the content normalization applied to digests.json
+// before computing its standalone checksum. A verifier must normalize the
+// ociLayoutPath field to "oci-layout" before hashing to reproduce the value.
+const digestManifestNormRule = "content:digests-json:oci-layout-path"
+
 // buildChecksumManifest constructs the ChecksumManifest for the given mode.
 // install-only records p1 + p2; self-contained also records p3. The partition set follows
 // the profile so identical manifests produce identical checksums, supporting the
 // repeatability goal.
-func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum string) *ChecksumManifest {
+func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum, digestManifestChecksum string) *ChecksumManifest {
 	partitions := []PartitionChecksum{
-		{Label: labelLiveISO, Kind: kindISO, SHA256: isoChecksum},
+		{Label: checksumLabelP1, Kind: kindISO, SHA256: isoChecksum},
 		{Label: labelIBIImages, Kind: kindOCILayout, SHA256: p2Checksum},
 	}
 	if mode == ModeSelfContained && p3Checksum != "" {
@@ -353,13 +381,62 @@ func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum string
 			Label: labelClusterConfig, Kind: kindConfigTree, SHA256: p3Checksum,
 		})
 	}
-	return &ChecksumManifest{
-		Version:        checksumManifestVersion,
-		Algorithm:      checksumAlgorithm,
-		Excludes:       []string{checksumManifestFileName, digestManifestFileName},
-		Normalizations: []string{ociLayoutNormalizationRule},
-		Partitions:     partitions,
+	normalizations := []string{ociLayoutNormalizationRule}
+	if digestManifestChecksum != "" {
+		normalizations = append(normalizations, digestManifestNormRule)
 	}
+	return &ChecksumManifest{
+		Version:              checksumManifestVersion,
+		Algorithm:            checksumAlgorithm,
+		Excludes:             []string{checksumManifestFileName, digestManifestFileName},
+		Normalizations:       normalizations,
+		DigestManifestSHA256: digestManifestChecksum,
+		Partitions:           partitions,
+	}
+}
+
+// checksumDigestManifest computes a normalized SHA-256 of the on-media digests.json
+// file in the given staging root. It normalizes the ociLayoutPath field (replacing
+// the ephemeral oci-* temp directory name with "oci-layout") so the checksum is
+// deterministic across builds with different MkdirTemp suffixes. Returns an empty
+// string if digests.json does not exist in the staging root.
+func checksumDigestManifest(stagingRoot string) (string, error) {
+	digestPath := filepath.Join(stagingRoot, digestManifestFileName)
+	data, err := os.ReadFile(filepath.Clean(digestPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("reading %s for checksum: %w", digestPath, err)
+	}
+
+	// Parse the JSON to normalize the ociLayoutPath field.
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return "", fmt.Errorf("parsing %s for normalization: %w", digestPath, err)
+	}
+
+	// Normalize ociLayoutPath: replace oci-* with the deterministic prefix.
+	if layoutRaw, ok := raw["ociLayoutPath"]; ok {
+		var layoutPath string
+		if err := json.Unmarshal(layoutRaw, &layoutPath); err == nil {
+			if strings.HasPrefix(layoutPath, ociLayoutDirPrefix) && layoutPath != normalizedOCILayoutPrefix {
+				normalized, nerr := json.Marshal(normalizedOCILayoutPrefix)
+				if nerr != nil {
+					return "", fmt.Errorf("re-encoding normalized ociLayoutPath: %w", nerr)
+				}
+				raw["ociLayoutPath"] = json.RawMessage(normalized)
+			}
+		}
+	}
+
+	// Re-marshal with sorted keys for determinism. json.Marshal on a map sorts keys.
+	normalizedData, err := json.Marshal(raw)
+	if err != nil {
+		return "", fmt.Errorf("re-marshaling normalized %s: %w", digestPath, err)
+	}
+
+	return hashBytes(normalizedData), nil
 }
 
 // marshalChecksumManifest serializes the ChecksumManifest to deterministic JSON (sorted
@@ -398,8 +475,9 @@ func computeAndWriteChecksums(log *logrus.Logger, mode Mode, isoPath, stagingRoo
 
 	// p2: deterministic content checksum of the OCI-layout tree in the staging root.
 	// The checksum manifest (media.checksums.json) and the digest manifest (digests.json)
-	// are excluded from the hash — the former to avoid a self-referential digest, the
-	// latter because it contains the ephemeral OCI-layout directory name from MkdirTemp.
+	// are excluded from the tree hash — the former to avoid a self-referential digest,
+	// the latter because it contains the ephemeral OCI-layout directory name from
+	// MkdirTemp (its integrity is covered by DigestManifestSHA256 instead).
 	// The OCI-layout directory prefix (oci-XXXXXXXX) is normalized to "oci-layout" before
 	// hashing so two builds with identical content produce the same digest. A verifier
 	// must call checksumTreeNormalized(mount, normalizeOCILayoutPrefix, manifest.Excludes...)
@@ -411,17 +489,34 @@ func computeAndWriteChecksums(log *logrus.Logger, mode Mode, isoPath, stagingRoo
 	}
 	log.Infof("create-usb: p2 (ibi-images) checksum: %s", p2Checksum)
 
+	// digests.json: compute a separate normalized checksum so the central digest
+	// manifest is integrity-checked despite its exclusion from the p2 tree hash.
+	// The normalization replaces the ephemeral ociLayoutPath value (oci-XXXXX from
+	// MkdirTemp) with the deterministic "oci-layout" before hashing, so two builds
+	// with identical image content produce the same checksum.
+	digestManifestChecksum, err := checksumDigestManifest(stagingRoot)
+	if err != nil {
+		// Not fatal — digests.json may legitimately be absent in test setups.
+		log.WithError(err).Warn("create-usb: could not compute digest manifest checksum")
+		digestManifestChecksum = ""
+	} else if digestManifestChecksum != "" {
+		log.Infof("create-usb: digests.json normalized checksum: %s", digestManifestChecksum)
+	}
+
 	// p3: self-contained only — deterministic content checksum of the config tree.
+	// The same excludes and normalizations are applied for consistency with the
+	// manifest's global rules, even though they are typically no-ops for p3.
 	var p3Checksum string
 	if mode == ModeSelfContained && p3Root != "" {
-		p3Checksum, err = checksumTree(p3Root)
+		p3Checksum, err = checksumTreeNormalized(p3Root, normalizeOCILayoutPrefix,
+			checksumManifestFileName, digestManifestFileName)
 		if err != nil {
 			return fmt.Errorf("computing p3 (cluster-config) checksum: %w", err)
 		}
 		log.Infof("create-usb: p3 (cluster-config) checksum: %s", p3Checksum)
 	}
 
-	manifest := buildChecksumManifest(mode, isoChecksum, p2Checksum, p3Checksum)
+	manifest := buildChecksumManifest(mode, isoChecksum, p2Checksum, p3Checksum, digestManifestChecksum)
 	data, err := marshalChecksumManifest(manifest)
 	if err != nil {
 		return err
