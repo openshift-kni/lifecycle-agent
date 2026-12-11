@@ -1,0 +1,364 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package createusb
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestChecksumManifestSchemaRoundTrips verifies that ChecksumManifest marshals to the
+// expected JSON schema and round-trips (marshal/unmarshal) with version and all fields
+// intact.
+func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
+	manifest := &ChecksumManifest{
+		Version:   checksumManifestVersion,
+		Algorithm: checksumAlgorithm,
+		Partitions: []PartitionChecksum{
+			{Label: "p1", Kind: kindISO, SHA256: validSHA256},
+			{Label: labelIBIImages, Kind: kindOCILayout, SHA256: validSHA256},
+			{Label: labelClusterConfig, Kind: kindConfigTree, SHA256: validSHA256},
+		},
+	}
+
+	data, err := marshalChecksumManifest(manifest)
+	require.NoError(t, err)
+
+	// Verify the JSON contains expected structure.
+	var raw map[string]interface{}
+	require.NoError(t, json.Unmarshal(data, &raw))
+	assert.Equal(t, float64(checksumManifestVersion), raw["version"])
+	assert.Equal(t, checksumAlgorithm, raw["algorithm"])
+	parts, ok := raw["partitions"].([]interface{})
+	require.True(t, ok, "partitions must be an array")
+	assert.Len(t, parts, 3)
+
+	// Round-trip: unmarshal back into a typed struct.
+	var parsed ChecksumManifest
+	require.NoError(t, json.Unmarshal(data, &parsed))
+	assert.Equal(t, checksumManifestVersion, parsed.Version)
+	assert.Equal(t, checksumAlgorithm, parsed.Algorithm)
+	require.Len(t, parsed.Partitions, 3)
+	assert.Equal(t, "p1", parsed.Partitions[0].Label)
+	assert.Equal(t, kindISO, parsed.Partitions[0].Kind)
+	assert.Equal(t, validSHA256, parsed.Partitions[0].SHA256)
+	assert.Equal(t, labelIBIImages, parsed.Partitions[1].Label)
+	assert.Equal(t, kindOCILayout, parsed.Partitions[1].Kind)
+	assert.Equal(t, labelClusterConfig, parsed.Partitions[2].Label)
+	assert.Equal(t, kindConfigTree, parsed.Partitions[2].Kind)
+}
+
+// TestChecksumManifestInstallOnlyProfile verifies that install-only media records only
+// p1 + p2 and never includes p3 (cluster-config).
+func TestChecksumManifestInstallOnlyProfile(t *testing.T) {
+	manifest := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "")
+	assert.Len(t, manifest.Partitions, 2, "install-only must record exactly p1 + p2")
+	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
+}
+
+// TestChecksumManifestSelfContainedProfile verifies that self-contained media records
+// p1 + p2 + p3.
+func TestChecksumManifestSelfContainedProfile(t *testing.T) {
+	manifest := buildChecksumManifest(ModeSelfContained, "aaa", "bbb", "ccc")
+	assert.Len(t, manifest.Partitions, 3, "self-contained must record p1 + p2 + p3")
+	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
+	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
+}
+
+// TestP4NeverIncluded verifies that the ibi-status (p4) partition is never included in
+// the checksum manifest for any profile.
+func TestP4NeverIncluded(t *testing.T) {
+	for _, mode := range []Mode{ModeInstallOnly, ModeSelfContained} {
+		manifest := buildChecksumManifest(mode, "aaa", "bbb", "ccc")
+		for _, p := range manifest.Partitions {
+			assert.NotEqual(t, labelIBIStatus, p.Label,
+				"ibi-status (p4) must never be included in the checksum manifest (mode=%s)", mode)
+		}
+	}
+}
+
+// TestChecksumFile verifies that checksumFile produces the correct SHA-256 for a known
+// file content.
+func TestChecksumFile(t *testing.T) {
+	content := []byte("hello, checksums!")
+	expectedHash := sha256.Sum256(content)
+	expected := hex.EncodeToString(expectedHash[:])
+
+	path := filepath.Join(t.TempDir(), "test.iso")
+	require.NoError(t, os.WriteFile(path, content, 0o644))
+
+	got, err := checksumFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, expected, got)
+}
+
+// TestChecksumFileNonexistent verifies that checksumFile returns an error for a
+// nonexistent file.
+func TestChecksumFileNonexistent(t *testing.T) {
+	_, err := checksumFile(filepath.Join(t.TempDir(), "nonexistent"))
+	assert.Error(t, err)
+}
+
+// TestChecksumTree verifies that checksumTree produces a deterministic hash for a
+// known tree structure.
+func TestChecksumTree(t *testing.T) {
+	root := t.TempDir()
+
+	// Create a small tree.
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "subdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "file-a.txt"), []byte("alpha"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "subdir", "file-b.txt"), []byte("beta"), 0o644))
+
+	checksum1, err := checksumTree(root)
+	require.NoError(t, err)
+	assert.Len(t, checksum1, 64, "SHA-256 hex digest must be 64 characters")
+
+	// Same tree content in a different temp directory produces the same checksum.
+	root2 := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root2, "subdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "file-a.txt"), []byte("alpha"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "subdir", "file-b.txt"), []byte("beta"), 0o644))
+
+	checksum2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.Equal(t, checksum1, checksum2, "identical trees must produce identical checksums")
+}
+
+// TestChecksumTreeDifferentContent verifies that different file content produces a
+// different checksum.
+func TestChecksumTreeDifferentContent(t *testing.T) {
+	root1 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root1, "file.txt"), []byte("content-a"), 0o644))
+
+	root2 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "file.txt"), []byte("content-b"), 0o644))
+
+	c1, err := checksumTree(root1)
+	require.NoError(t, err)
+	c2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.NotEqual(t, c1, c2, "different content must produce different checksums")
+}
+
+// TestChecksumTreeEmptyDir verifies that checksumTree handles an empty directory (no
+// files) gracefully and produces a deterministic checksum.
+func TestChecksumTreeEmptyDir(t *testing.T) {
+	root := t.TempDir()
+	checksum, err := checksumTree(root)
+	require.NoError(t, err)
+	assert.Len(t, checksum, 64, "empty-tree checksum must be a valid SHA-256 hex digest")
+
+	// An empty tree always produces the same checksum.
+	root2 := t.TempDir()
+	checksum2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.Equal(t, checksum, checksum2, "two empty trees must produce the same checksum")
+}
+
+// TestRepeatability verifies that two assemblies of the same content produce identical
+// partition checksums, supporting the repeatability goal.
+func TestRepeatability(t *testing.T) {
+	// Simulate two builds of the same manifest: same ISO content, same p2 tree, same p3 tree.
+	isoDir := t.TempDir()
+	isoContent := []byte("rhcos-live.iso-content-for-test")
+	iso1 := filepath.Join(isoDir, "build1.iso")
+	iso2 := filepath.Join(isoDir, "build2.iso")
+	require.NoError(t, os.WriteFile(iso1, isoContent, 0o644))
+	require.NoError(t, os.WriteFile(iso2, isoContent, 0o644))
+
+	// Create identical p2 staging trees.
+	p2a := t.TempDir()
+	p2b := t.TempDir()
+	for _, root := range []string{p2a, p2b} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "oci", "blobs"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "oci", "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "oci", "blobs", "layer"), []byte("blob-data"), 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "digests.json"), []byte(`{"version":3}`), 0o644))
+	}
+
+	// Create identical p3 trees.
+	p3a := t.TempDir()
+	p3b := t.TempDir()
+	for _, root := range []string{p3a, p3b} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "config.yaml"), []byte("key: value"), 0o644))
+	}
+
+	// Build checksums for both "builds".
+	isoC1, err := checksumFile(iso1)
+	require.NoError(t, err)
+	isoC2, err := checksumFile(iso2)
+	require.NoError(t, err)
+
+	p2C1, err := checksumTree(p2a)
+	require.NoError(t, err)
+	p2C2, err := checksumTree(p2b)
+	require.NoError(t, err)
+
+	p3C1, err := checksumTree(p3a)
+	require.NoError(t, err)
+	p3C2, err := checksumTree(p3b)
+	require.NoError(t, err)
+
+	assert.Equal(t, isoC1, isoC2, "ISO checksums must be identical for identical content")
+	assert.Equal(t, p2C1, p2C2, "p2 checksums must be identical for identical trees")
+	assert.Equal(t, p3C1, p3C2, "p3 checksums must be identical for identical trees")
+
+	m1 := buildChecksumManifest(ModeSelfContained, isoC1, p2C1, p3C1)
+	m2 := buildChecksumManifest(ModeSelfContained, isoC2, p2C2, p3C2)
+
+	data1, err := marshalChecksumManifest(m1)
+	require.NoError(t, err)
+	data2, err := marshalChecksumManifest(m2)
+	require.NoError(t, err)
+	assert.Equal(t, data1, data2, "two builds of the same manifest must produce byte-identical checksum manifests")
+}
+
+// TestComputeAndWriteChecksumsInstallOnly verifies that computeAndWriteChecksums writes
+// the manifest to both paths for install-only media with the correct partition set.
+func TestComputeAndWriteChecksumsInstallOnly(t *testing.T) {
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "usb.img")
+
+	// Create a fake ISO.
+	isoPath := filepath.Join(dir, "test.iso")
+	require.NoError(t, os.WriteFile(isoPath, []byte("iso-content"), 0o644))
+
+	// Create a fake staging root (p2).
+	stagingRoot := filepath.Join(dir, "staging")
+	require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingRoot, "digests.json"), []byte(`{"version":3}`), 0o644))
+
+	log := testLogger()
+	err := computeAndWriteChecksums(log, ModeInstallOnly, isoPath, stagingRoot, "", outputPath)
+	require.NoError(t, err)
+
+	// Verify on-media manifest (at staging root, beside digests.json).
+	onMediaPath := filepath.Join(stagingRoot, checksumManifestFileName)
+	assert.FileExists(t, onMediaPath)
+	onMediaData, err := os.ReadFile(onMediaPath)
+	require.NoError(t, err)
+
+	var onMedia ChecksumManifest
+	require.NoError(t, json.Unmarshal(onMediaData, &onMedia))
+	assert.Equal(t, checksumManifestVersion, onMedia.Version)
+	assert.Equal(t, checksumAlgorithm, onMedia.Algorithm)
+	assert.Len(t, onMedia.Partitions, 2, "install-only: p1 + p2 only")
+	assert.Equal(t, "p1", onMedia.Partitions[0].Label)
+	assert.Equal(t, kindISO, onMedia.Partitions[0].Kind)
+	assert.Equal(t, labelIBIImages, onMedia.Partitions[1].Label)
+	assert.Equal(t, kindOCILayout, onMedia.Partitions[1].Kind)
+
+	// Verify beside-output copy.
+	besidePath := outputPath + checksumManifestSuffix
+	assert.FileExists(t, besidePath)
+	besideData, err := os.ReadFile(besidePath)
+	require.NoError(t, err)
+	assert.Equal(t, onMediaData, besideData, "on-media and beside-output copies must be byte-identical")
+}
+
+// TestComputeAndWriteChecksumsSelfContained verifies that computeAndWriteChecksums writes
+// the manifest with p1 + p2 + p3 for self-contained media.
+func TestComputeAndWriteChecksumsSelfContained(t *testing.T) {
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "usb.img")
+
+	// Create a fake ISO.
+	isoPath := filepath.Join(dir, "test.iso")
+	require.NoError(t, os.WriteFile(isoPath, []byte("iso-content"), 0o644))
+
+	// Create a fake staging root (p2).
+	stagingRoot := filepath.Join(dir, "staging")
+	require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingRoot, "digests.json"), []byte(`{"version":3}`), 0o644))
+
+	// Create a fake p3 root.
+	p3Root := filepath.Join(dir, "p3")
+	require.NoError(t, os.MkdirAll(p3Root, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(p3Root, "config.yaml"), []byte("key: value"), 0o644))
+
+	log := testLogger()
+	err := computeAndWriteChecksums(log, ModeSelfContained, isoPath, stagingRoot, p3Root, outputPath)
+	require.NoError(t, err)
+
+	// Verify on-media manifest.
+	onMediaPath := filepath.Join(stagingRoot, checksumManifestFileName)
+	onMediaData, err := os.ReadFile(onMediaPath)
+	require.NoError(t, err)
+
+	var manifest ChecksumManifest
+	require.NoError(t, json.Unmarshal(onMediaData, &manifest))
+	assert.Len(t, manifest.Partitions, 3, "self-contained: p1 + p2 + p3")
+	assert.Equal(t, "p1", manifest.Partitions[0].Label)
+	assert.Equal(t, labelIBIImages, manifest.Partitions[1].Label)
+	assert.Equal(t, labelClusterConfig, manifest.Partitions[2].Label)
+	assert.Equal(t, kindConfigTree, manifest.Partitions[2].Kind)
+
+	// p4 must not be present.
+	for _, p := range manifest.Partitions {
+		assert.NotEqual(t, labelIBIStatus, p.Label, "p4 must never be included")
+	}
+}
+
+// TestChecksumManifestDeterministicJSON verifies that the same ChecksumManifest always
+// produces byte-identical JSON, supporting comparison of two builds.
+func TestChecksumManifestDeterministicJSON(t *testing.T) {
+	m := &ChecksumManifest{
+		Version:   checksumManifestVersion,
+		Algorithm: checksumAlgorithm,
+		Partitions: []PartitionChecksum{
+			{Label: "p1", Kind: kindISO, SHA256: "aaa"},
+			{Label: labelIBIImages, Kind: kindOCILayout, SHA256: "bbb"},
+		},
+	}
+
+	data1, err := marshalChecksumManifest(m)
+	require.NoError(t, err)
+	data2, err := marshalChecksumManifest(m)
+	require.NoError(t, err)
+	assert.Equal(t, data1, data2, "identical manifests must produce byte-identical JSON")
+}
+
+// TestChecksumTreeWithSymlink verifies that symlinks are handled correctly by hashing
+// their target path rather than following them.
+func TestChecksumTreeWithSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target.txt")
+	require.NoError(t, os.WriteFile(target, []byte("target content"), 0o644))
+	require.NoError(t, os.Symlink("target.txt", filepath.Join(root, "link.txt")))
+
+	checksum, err := checksumTree(root)
+	require.NoError(t, err)
+	assert.Len(t, checksum, 64)
+
+	// Same tree structure with symlink produces the same checksum.
+	root2 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "target.txt"), []byte("target content"), 0o644))
+	require.NoError(t, os.Symlink("target.txt", filepath.Join(root2, "link.txt")))
+
+	checksum2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.Equal(t, checksum, checksum2, "identical trees with symlinks must produce identical checksums")
+}
