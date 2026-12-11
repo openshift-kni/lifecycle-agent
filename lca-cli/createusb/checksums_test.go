@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,8 +45,13 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	assert.Equal(t, checksumAlgorithm, raw["algorithm"])
 	excludes, ok := raw["excludes"].([]interface{})
 	require.True(t, ok, "excludes must be an array")
-	assert.Len(t, excludes, 1)
+	assert.Len(t, excludes, 2)
 	assert.Equal(t, checksumManifestFileName, excludes[0])
+	assert.Equal(t, digestManifestFileName, excludes[1])
+	normalizations, nOk := raw["normalizations"].([]interface{})
+	require.True(t, nOk, "normalizations must be an array")
+	assert.Len(t, normalizations, 1)
+	assert.Equal(t, ociLayoutNormalizationRule, normalizations[0])
 	parts, ok := raw["partitions"].([]interface{})
 	require.True(t, ok, "partitions must be an array")
 	assert.Len(t, parts, 3)
@@ -55,8 +61,11 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &parsed))
 	assert.Equal(t, checksumManifestVersion, parsed.Version)
 	assert.Equal(t, checksumAlgorithm, parsed.Algorithm)
-	require.Len(t, parsed.Excludes, 1)
+	require.Len(t, parsed.Excludes, 2)
 	assert.Equal(t, checksumManifestFileName, parsed.Excludes[0])
+	assert.Equal(t, digestManifestFileName, parsed.Excludes[1])
+	require.Len(t, parsed.Normalizations, 1)
+	assert.Equal(t, ociLayoutNormalizationRule, parsed.Normalizations[0])
 	require.Len(t, parsed.Partitions, 3)
 	assert.Equal(t, "p1", parsed.Partitions[0].Label)
 	assert.Equal(t, kindISO, parsed.Partitions[0].Kind)
@@ -381,8 +390,8 @@ func TestChecksumTreeExcludeNames(t *testing.T) {
 
 // TestVerificationRoundTrip verifies the end-to-end scenario: after
 // computeAndWriteChecksums writes media.checksums.json into the staging root, a verifier
-// re-computing checksumTree with the documented exclusion gets the same p2 hash recorded
-// in the manifest.
+// re-computing checksumTreeNormalized with the documented exclusions and normalizations
+// gets the same p2 hash recorded in the manifest.
 func TestVerificationRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	outputPath := filepath.Join(dir, "usb.img")
@@ -409,15 +418,130 @@ func TestVerificationRoundTrip(t *testing.T) {
 
 	var manifest ChecksumManifest
 	require.NoError(t, json.Unmarshal(manifestData, &manifest))
-	require.Len(t, manifest.Excludes, 1, "manifest must document its self-exclusion")
+	require.Len(t, manifest.Excludes, 2, "manifest must document its exclusions")
 	assert.Equal(t, checksumManifestFileName, manifest.Excludes[0])
+	assert.Equal(t, digestManifestFileName, manifest.Excludes[1])
+	require.Len(t, manifest.Normalizations, 1, "manifest must document its normalizations")
+	assert.Equal(t, ociLayoutNormalizationRule, manifest.Normalizations[0])
 
-	// A verifier re-computes the p2 tree hash using the documented exclusion.
-	verifierP2, err := checksumTree(stagingRoot, manifest.Excludes...)
+	// A verifier re-computes the p2 tree hash using the documented exclusions and
+	// normalizations. The normalization is a no-op here (the test uses "oci/" not
+	// "oci-*/"), but it exercises the verifier's intended code path.
+	verifierP2, err := checksumTreeNormalized(stagingRoot, normalizeOCILayoutPrefix, manifest.Excludes...)
 	require.NoError(t, err)
 
 	// The re-computed hash must match the recorded p2 hash.
 	require.Len(t, manifest.Partitions, 2)
 	assert.Equal(t, manifest.Partitions[1].SHA256, verifierP2,
 		"verifier re-computation of p2 must match the recorded hash")
+}
+
+// TestChecksumTreeRootOnlyExclude verifies that excludeNames only excludes files at
+// the tree root, not nested files with the same basename.
+func TestChecksumTreeRootOnlyExclude(t *testing.T) {
+	root := t.TempDir()
+
+	// Create a root-level file and a nested file with the same name as the exclude target.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "data.bin"), []byte("payload"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, checksumManifestFileName), []byte("root manifest"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "subdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "subdir", checksumManifestFileName), []byte("nested manifest"), 0o644))
+
+	// Hash with exclusion: root-level manifest excluded, nested manifest included.
+	hashExcluded, err := checksumTree(root, checksumManifestFileName)
+	require.NoError(t, err)
+
+	// Build a reference tree without the root-level manifest but with the nested one.
+	rootRef := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootRef, "data.bin"), []byte("payload"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(rootRef, "subdir"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(rootRef, "subdir", checksumManifestFileName), []byte("nested manifest"), 0o644))
+
+	hashRef, err := checksumTree(rootRef)
+	require.NoError(t, err)
+
+	assert.Equal(t, hashRef, hashExcluded,
+		"excluding a root-level file must not exclude nested files with the same name")
+}
+
+// TestChecksumTreeSpecialFile verifies that checksumTree handles non-regular,
+// non-symlink entries (such as FIFOs) without blocking or erroring by hashing
+// their type metadata instead of opening them.
+func TestChecksumTreeSpecialFile(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "regular.txt"), []byte("hello"), 0o644))
+
+	// Create a FIFO (named pipe) — opening it for read would block indefinitely.
+	fifoPath := filepath.Join(root, "my.fifo")
+	require.NoError(t, syscall.Mkfifo(fifoPath, 0o644))
+
+	// checksumTree must complete without blocking.
+	checksum, err := checksumTree(root)
+	require.NoError(t, err)
+	assert.Len(t, checksum, 64)
+
+	// Same tree with FIFO produces the same checksum (deterministic).
+	root2 := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "regular.txt"), []byte("hello"), 0o644))
+	require.NoError(t, syscall.Mkfifo(filepath.Join(root2, "my.fifo"), 0o644))
+
+	checksum2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.Equal(t, checksum, checksum2, "identical trees with FIFOs must produce identical checksums")
+}
+
+// TestChecksumTreeNormalization verifies that checksumTreeNormalized normalizes
+// OCI-layout directory prefixes so two builds with different MkdirTemp suffixes
+// produce the same hash.
+func TestChecksumTreeNormalization(t *testing.T) {
+	// Build two trees with different oci- random suffixes but identical content.
+	root1 := t.TempDir()
+	oci1 := filepath.Join(root1, "oci-abc123")
+	require.NoError(t, os.MkdirAll(filepath.Join(oci1, "blobs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(oci1, "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(oci1, "blobs", "layer"), []byte("blob-data"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root1, "lca-cli"), []byte("binary"), 0o755))
+
+	root2 := t.TempDir()
+	oci2 := filepath.Join(root2, "oci-xyz789")
+	require.NoError(t, os.MkdirAll(filepath.Join(oci2, "blobs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(oci2, "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(oci2, "blobs", "layer"), []byte("blob-data"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root2, "lca-cli"), []byte("binary"), 0o755))
+
+	// Without normalization: different hashes (different directory names in paths).
+	raw1, err := checksumTree(root1)
+	require.NoError(t, err)
+	raw2, err := checksumTree(root2)
+	require.NoError(t, err)
+	assert.NotEqual(t, raw1, raw2, "without normalization, different oci- prefixes produce different hashes")
+
+	// With normalization: identical hashes.
+	norm1, err := checksumTreeNormalized(root1, normalizeOCILayoutPrefix)
+	require.NoError(t, err)
+	norm2, err := checksumTreeNormalized(root2, normalizeOCILayoutPrefix)
+	require.NoError(t, err)
+	assert.Equal(t, norm1, norm2, "with normalization, different oci- prefixes must produce identical hashes")
+}
+
+// TestNormalizeOCILayoutPrefix verifies the path normalization function.
+func TestNormalizeOCILayoutPrefix(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected string
+	}{
+		{"oci-abc123/index.json", "oci-layout/index.json"},
+		{"oci-abc123/blobs/sha256/xxx", "oci-layout/blobs/sha256/xxx"},
+		{"oci-abc123", "oci-layout"},
+		{"store/overlay/xxx", "store/overlay/xxx"},
+		{"lca-cli", "lca-cli"},
+		{"oci/file", "oci/file"}, // no hyphen suffix — not an oci- temp dir
+		{"other-prefix/file", "other-prefix/file"},
+		{"oci-layout/index.json", "oci-layout/index.json"}, // already canonical
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			assert.Equal(t, tt.expected, normalizeOCILayoutPrefix(tt.input))
+		})
+	}
 }

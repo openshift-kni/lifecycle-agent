@@ -42,6 +42,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/sirupsen/logrus"
 )
@@ -60,6 +61,16 @@ const (
 
 	// checksumAlgorithm is the hash algorithm used for partition checksums.
 	checksumAlgorithm = "sha256"
+
+	// normalizedOCILayoutPrefix is the deterministic prefix used in checksumTree
+	// path normalization, replacing the random MkdirTemp suffix in OCI-layout
+	// directory names so that two builds with identical content produce the same hash.
+	normalizedOCILayoutPrefix = "oci-layout"
+
+	// ociLayoutNormalizationRule is the identifier recorded in the checksum manifest's
+	// Normalizations field. A verifier must normalize top-level directory names matching
+	// the oci- prefix to normalizedOCILayoutPrefix before hashing.
+	ociLayoutNormalizationRule = "oci-prefix:oci-layout"
 )
 
 // Partition kind identifiers for the checksum manifest.
@@ -77,10 +88,16 @@ type ChecksumManifest struct {
 	Version int `json:"version"`
 	// Algorithm is the hash algorithm used (always "sha256").
 	Algorithm string `json:"algorithm"`
-	// Excludes lists file names excluded from tree-based checksums so a verifier knows
-	// to skip them when re-computing the hash. The checksum manifest itself is always
-	// excluded from the p2 hash to avoid a self-referential digest.
+	// Excludes lists file names excluded from tree-based checksums at the tree root so
+	// a verifier knows to skip them when re-computing the hash. The checksum manifest
+	// itself and the digest manifest are always excluded from the p2 hash — the former
+	// to avoid a self-referential digest, the latter because it contains the ephemeral
+	// OCI-layout directory name.
 	Excludes []string `json:"excludes,omitempty"`
+	// Normalizations lists path normalization rules applied during tree-based checksums
+	// so a verifier can reproduce the hash. Each entry is a rule identifier; the
+	// verifier must apply the same normalizations when re-computing the tree hash.
+	Normalizations []string `json:"normalizations,omitempty"`
 	// Partitions is the ordered set of per-partition checksums.
 	Partitions []PartitionChecksum `json:"partitions"`
 }
@@ -112,7 +129,19 @@ func checksumFile(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// checksumTree computes a deterministic SHA-256 content checksum of a directory tree.
+// checksumTree computes a deterministic SHA-256 content checksum of a directory tree,
+// delegating to checksumTreeNormalized with no path normalization. See
+// checksumTreeNormalized for the full algorithm documentation.
+//
+// The optional excludeNames parameter specifies base file names to skip when they
+// appear at the tree root (not in subdirectories).
+func checksumTree(root string, excludeNames ...string) (string, error) {
+	return checksumTreeNormalized(root, nil, excludeNames...)
+}
+
+// checksumTreeNormalized computes a deterministic SHA-256 content checksum of a
+// directory tree, with optional path normalization and root-only file exclusion.
+//
 // It walks the tree in lexicographic order, hashing each non-directory entry's relative
 // path and content into a single running hash. The resulting digest is stable across
 // cosmetic filesystem-metadata differences (timestamps, ownership, inode layout) and
@@ -127,21 +156,31 @@ func checksumFile(path string) (string, error) {
 // Symlinks are hashed by their target path (not followed), so the checksum captures
 // the link structure faithfully without chasing external references.
 //
-// The optional excludeNames parameter specifies base file names to skip during the
-// walk. This is used to exclude the checksum manifest itself from the p2 hash so a
-// verifier re-computing the tree hash on the mounted partition gets the same value.
-func checksumTree(root string, excludeNames ...string) (string, error) {
-	excludeSet := make(map[string]struct{}, len(excludeNames))
-	for _, name := range excludeNames {
+// Non-regular, non-symlink entries (device nodes, FIFOs, sockets) are hashed by their
+// type metadata without opening them, so a tree containing special files does not block
+// or fail checksumming.
+//
+// The normalizeRel parameter, if non-nil, normalizes each file's relative path before
+// hashing and sorting, so that ephemeral path components (e.g. a random MkdirTemp
+// suffix) do not affect the digest.
+//
+// The excludeRootNames parameter specifies base file names to skip when they appear at
+// the tree root (filepath.Dir(rel) == "."). Only root-level files are excluded; nested
+// files with the same basename are still included in the hash.
+func checksumTreeNormalized(root string, normalizeRel func(string) string, excludeRootNames ...string) (string, error) {
+	excludeSet := make(map[string]struct{}, len(excludeRootNames))
+	for _, name := range excludeRootNames {
 		excludeSet[name] = struct{}{}
 	}
 	// Collect all entries first, then sort for determinism. filepath.WalkDir returns
-	// entries in lexical order within each directory, but we sort the full relative
-	// paths to guarantee a stable global order regardless of platform.
+	// entries in lexical order within each directory, but we sort the full (normalized)
+	// relative paths to guarantee a stable global order regardless of platform or
+	// ephemeral path components.
 	type entry struct {
-		rel  string
-		path string
-		info fs.DirEntry
+		rel    string // original relative path (for error messages and file access)
+		normed string // normalized relative path (for hashing and sorting)
+		path   string
+		info   fs.DirEntry
 	}
 	var entries []entry
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -151,38 +190,46 @@ func checksumTree(root string, excludeNames ...string) (string, error) {
 		if d.IsDir() {
 			return nil
 		}
-		if _, excluded := excludeSet[d.Name()]; excluded {
-			return nil
-		}
 		rel, rerr := filepath.Rel(root, path)
 		if rerr != nil {
 			return fmt.Errorf("computing relative path for %q: %w", path, rerr)
 		}
-		entries = append(entries, entry{rel: rel, path: path, info: d})
+		// Exclude only root-level files matching excludeRootNames, not nested files
+		// with the same basename.
+		if _, excluded := excludeSet[d.Name()]; excluded && filepath.Dir(rel) == "." {
+			return nil
+		}
+		normed := filepath.ToSlash(rel)
+		if normalizeRel != nil {
+			normed = normalizeRel(normed)
+		}
+		entries = append(entries, entry{rel: rel, normed: normed, path: path, info: d})
 		return nil
 	})
 	if err != nil {
 		return "", fmt.Errorf("walking tree %q for checksum: %w", root, err)
 	}
 
-	sort.Slice(entries, func(i, j int) bool { return entries[i].rel < entries[j].rel })
+	// Sort by normalized path so the hash is deterministic even when ephemeral path
+	// components (e.g. a random MkdirTemp suffix) change the lexicographic order.
+	sort.Slice(entries, func(i, j int) bool { return entries[i].normed < entries[j].normed })
 
 	h := sha256.New()
 	for _, e := range entries {
-		// Hash the relative path so two trees with identical content under different
-		// roots produce the same checksum. Use '/' as separator for cross-platform
-		// determinism. A null byte separates the path from the content so distinct
-		// tree structures are never ambiguous (see function doc).
-		normalizedRel := filepath.ToSlash(e.rel)
-		if _, werr := h.Write([]byte(normalizedRel)); werr != nil {
+		// Hash the normalized relative path so two trees with identical content under
+		// different roots produce the same checksum. The path uses '/' as separator for
+		// cross-platform determinism. A null byte separates the path from the content so
+		// distinct tree structures are never ambiguous (see function doc).
+		if _, werr := h.Write([]byte(e.normed)); werr != nil {
 			return "", fmt.Errorf("hashing path %q: %w", e.rel, werr)
 		}
 		if _, werr := h.Write([]byte{0}); werr != nil {
 			return "", fmt.Errorf("writing path separator for %q: %w", e.rel, werr)
 		}
 
-		// Symlinks: hash the target path instead of following the link.
-		if e.info.Type()&os.ModeSymlink != 0 {
+		switch {
+		case e.info.Type()&os.ModeSymlink != 0:
+			// Symlinks: hash the target path instead of following the link.
 			target, lerr := os.Readlink(e.path)
 			if lerr != nil {
 				return "", fmt.Errorf("reading symlink %q: %w", e.path, lerr)
@@ -190,28 +237,58 @@ func checksumTree(root string, excludeNames ...string) (string, error) {
 			if _, werr := h.Write([]byte(target)); werr != nil {
 				return "", fmt.Errorf("hashing symlink target for %q: %w", e.rel, werr)
 			}
-			if _, werr := h.Write([]byte{0}); werr != nil {
-				return "", fmt.Errorf("writing content terminator for %q: %w", e.rel, werr)
+
+		case e.info.Type().IsRegular():
+			// Regular files: stream content into the hash.
+			f, ferr := os.Open(filepath.Clean(e.path))
+			if ferr != nil {
+				return "", fmt.Errorf("opening %q for checksum: %w", e.path, ferr)
 			}
-			continue
+			if _, cerr := io.Copy(h, f); cerr != nil {
+				_ = f.Close()
+				return "", fmt.Errorf("reading %q for checksum: %w", e.path, cerr)
+			}
+			_ = f.Close()
+
+		default:
+			// Non-regular, non-symlink entries (device nodes, FIFOs, sockets): hash their
+			// type as metadata without opening them. Opening a FIFO could block indefinitely,
+			// a socket would error, and a device may produce unexpected reads. Hashing the
+			// type ensures the checksum captures the entry's presence and kind.
+			typeStr := "type:" + e.info.Type().String()
+			if _, werr := h.Write([]byte(typeStr)); werr != nil {
+				return "", fmt.Errorf("hashing special-file type for %q: %w", e.rel, werr)
+			}
 		}
 
-		// Regular files: stream content into the hash.
-		f, ferr := os.Open(filepath.Clean(e.path))
-		if ferr != nil {
-			return "", fmt.Errorf("opening %q for checksum: %w", e.path, ferr)
-		}
-		if _, cerr := io.Copy(h, f); cerr != nil {
-			_ = f.Close()
-			return "", fmt.Errorf("reading %q for checksum: %w", e.path, cerr)
-		}
-		_ = f.Close()
 		if _, werr := h.Write([]byte{0}); werr != nil {
 			return "", fmt.Errorf("writing content terminator for %q: %w", e.rel, werr)
 		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// normalizeOCILayoutPrefix replaces the first path component matching the OCI-layout
+// directory prefix (oci-XXXXXXXX from MkdirTemp) with a deterministic "oci-layout" so
+// that two builds with identical image content but different temp-dir suffixes produce
+// the same tree hash. It is passed as the normalizeRel callback to
+// checksumTreeNormalized for the p2 checksum.
+func normalizeOCILayoutPrefix(rel string) string {
+	idx := strings.IndexByte(rel, '/')
+	var top string
+	if idx >= 0 {
+		top = rel[:idx]
+	} else {
+		top = rel
+	}
+	if strings.HasPrefix(top, ociLayoutDirPrefix) && top != normalizedOCILayoutPrefix {
+		if idx >= 0 {
+			return normalizedOCILayoutPrefix + rel[idx:]
+		}
+		return normalizedOCILayoutPrefix
+	}
+	return rel
 }
 
 // buildChecksumManifest constructs the ChecksumManifest for the given mode.
@@ -229,10 +306,11 @@ func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum string
 		})
 	}
 	return &ChecksumManifest{
-		Version:    checksumManifestVersion,
-		Algorithm:  checksumAlgorithm,
-		Excludes:   []string{checksumManifestFileName},
-		Partitions: partitions,
+		Version:        checksumManifestVersion,
+		Algorithm:      checksumAlgorithm,
+		Excludes:       []string{checksumManifestFileName, digestManifestFileName},
+		Normalizations: []string{ociLayoutNormalizationRule},
+		Partitions:     partitions,
 	}
 }
 
@@ -271,11 +349,15 @@ func computeAndWriteChecksums(log *logrus.Logger, mode Mode, isoPath, stagingRoo
 	log.Infof("create-usb: p1 (live-iso) checksum: %s", isoChecksum)
 
 	// p2: deterministic content checksum of the OCI-layout tree in the staging root.
-	// The checksum manifest itself (media.checksums.json) is excluded from the hash so a
-	// verifier re-computing the tree hash on the mounted partition gets the same value —
-	// otherwise the manifest would be self-referential. A verifier must call
-	// checksumTree(mount, "media.checksums.json") to reproduce this value.
-	p2Checksum, err := checksumTree(stagingRoot, checksumManifestFileName)
+	// The checksum manifest (media.checksums.json) and the digest manifest (digests.json)
+	// are excluded from the hash — the former to avoid a self-referential digest, the
+	// latter because it contains the ephemeral OCI-layout directory name from MkdirTemp.
+	// The OCI-layout directory prefix (oci-XXXXXXXX) is normalized to "oci-layout" before
+	// hashing so two builds with identical content produce the same digest. A verifier
+	// must call checksumTreeNormalized(mount, normalizeOCILayoutPrefix, manifest.Excludes...)
+	// to reproduce this value.
+	p2Checksum, err := checksumTreeNormalized(stagingRoot, normalizeOCILayoutPrefix,
+		checksumManifestFileName, digestManifestFileName)
 	if err != nil {
 		return fmt.Errorf("computing p2 (ibi-images) checksum: %w", err)
 	}
