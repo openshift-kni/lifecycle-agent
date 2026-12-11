@@ -77,6 +77,10 @@ type ChecksumManifest struct {
 	Version int `json:"version"`
 	// Algorithm is the hash algorithm used (always "sha256").
 	Algorithm string `json:"algorithm"`
+	// Excludes lists file names excluded from tree-based checksums so a verifier knows
+	// to skip them when re-computing the hash. The checksum manifest itself is always
+	// excluded from the p2 hash to avoid a self-referential digest.
+	Excludes []string `json:"excludes,omitempty"`
 	// Partitions is the ordered set of per-partition checksums.
 	Partitions []PartitionChecksum `json:"partitions"`
 }
@@ -115,9 +119,22 @@ func checksumFile(path string) (string, error) {
 // depends only on the file paths and content — the properties that matter for
 // repeatability.
 //
+// Each entry is framed as [path \x00 content \x00] (with a null-byte separator between
+// the relative path and the content, and a null-byte terminator after the content) so
+// that distinct tree structures produce distinct hash inputs — e.g. a file named "ab"
+// with content "cd" is never confused with a file named "a" containing "bcd".
+//
 // Symlinks are hashed by their target path (not followed), so the checksum captures
 // the link structure faithfully without chasing external references.
-func checksumTree(root string) (string, error) {
+//
+// The optional excludeNames parameter specifies base file names to skip during the
+// walk. This is used to exclude the checksum manifest itself from the p2 hash so a
+// verifier re-computing the tree hash on the mounted partition gets the same value.
+func checksumTree(root string, excludeNames ...string) (string, error) {
+	excludeSet := make(map[string]struct{}, len(excludeNames))
+	for _, name := range excludeNames {
+		excludeSet[name] = struct{}{}
+	}
 	// Collect all entries first, then sort for determinism. filepath.WalkDir returns
 	// entries in lexical order within each directory, but we sort the full relative
 	// paths to guarantee a stable global order regardless of platform.
@@ -132,6 +149,9 @@ func checksumTree(root string) (string, error) {
 			return err
 		}
 		if d.IsDir() {
+			return nil
+		}
+		if _, excluded := excludeSet[d.Name()]; excluded {
 			return nil
 		}
 		rel, rerr := filepath.Rel(root, path)
@@ -151,10 +171,14 @@ func checksumTree(root string) (string, error) {
 	for _, e := range entries {
 		// Hash the relative path so two trees with identical content under different
 		// roots produce the same checksum. Use '/' as separator for cross-platform
-		// determinism.
+		// determinism. A null byte separates the path from the content so distinct
+		// tree structures are never ambiguous (see function doc).
 		normalizedRel := filepath.ToSlash(e.rel)
 		if _, werr := h.Write([]byte(normalizedRel)); werr != nil {
 			return "", fmt.Errorf("hashing path %q: %w", e.rel, werr)
+		}
+		if _, werr := h.Write([]byte{0}); werr != nil {
+			return "", fmt.Errorf("writing path separator for %q: %w", e.rel, werr)
 		}
 
 		// Symlinks: hash the target path instead of following the link.
@@ -165,6 +189,9 @@ func checksumTree(root string) (string, error) {
 			}
 			if _, werr := h.Write([]byte(target)); werr != nil {
 				return "", fmt.Errorf("hashing symlink target for %q: %w", e.rel, werr)
+			}
+			if _, werr := h.Write([]byte{0}); werr != nil {
+				return "", fmt.Errorf("writing content terminator for %q: %w", e.rel, werr)
 			}
 			continue
 		}
@@ -179,6 +206,9 @@ func checksumTree(root string) (string, error) {
 			return "", fmt.Errorf("reading %q for checksum: %w", e.path, cerr)
 		}
 		_ = f.Close()
+		if _, werr := h.Write([]byte{0}); werr != nil {
+			return "", fmt.Errorf("writing content terminator for %q: %w", e.rel, werr)
+		}
 	}
 
 	return hex.EncodeToString(h.Sum(nil)), nil
@@ -201,6 +231,7 @@ func buildChecksumManifest(mode Mode, isoChecksum, p2Checksum, p3Checksum string
 	return &ChecksumManifest{
 		Version:    checksumManifestVersion,
 		Algorithm:  checksumAlgorithm,
+		Excludes:   []string{checksumManifestFileName},
 		Partitions: partitions,
 	}
 }
@@ -240,7 +271,11 @@ func computeAndWriteChecksums(log *logrus.Logger, mode Mode, isoPath, stagingRoo
 	log.Infof("create-usb: p1 (live-iso) checksum: %s", isoChecksum)
 
 	// p2: deterministic content checksum of the OCI-layout tree in the staging root.
-	p2Checksum, err := checksumTree(stagingRoot)
+	// The checksum manifest itself (media.checksums.json) is excluded from the hash so a
+	// verifier re-computing the tree hash on the mounted partition gets the same value —
+	// otherwise the manifest would be self-referential. A verifier must call
+	// checksumTree(mount, "media.checksums.json") to reproduce this value.
+	p2Checksum, err := checksumTree(stagingRoot, checksumManifestFileName)
 	if err != nil {
 		return fmt.Errorf("computing p2 (ibi-images) checksum: %w", err)
 	}

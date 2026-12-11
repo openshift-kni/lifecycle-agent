@@ -11,7 +11,8 @@ manifest. Two profiles are supported:
 The CLI `lca-cli create-usb --output` path assembles bootable media: it builds the customized
 live ISO, writes it to the front of the image, appends the formatted, labelled data partitions
 after it (the layout below), and populates the `ibi-images` partition with the OCI image layout,
-the on-media `digests.json`, and the staged `lca-cli` binary (self-contained media also carries
+the on-media `digests.json`, the per-partition checksum manifest `media.checksums.json`,
+and the staged `lca-cli` binary (self-contained media also carries
 the read-only durability `store/`). The p3 render / digest-pin / mirror-scan behavior
 (`RenderP3Tree`, run from the `BuildImageLayout` stage) and the OCI image mirroring into
 `ibi-images` are wired into the command. See
@@ -56,8 +57,9 @@ the target stick. The check validates the final apparent size rather than the st
 `--usb-size` disables the check.
 
 The `ibi-images` partition is **sized to its actual payload**, not a fixed reservation: the OCI
-image layout, `digests.json`, the staged `lca-cli` binary, and (self-contained) the durability
-`store/` are built into scratch space first, the staged tree is measured, and the partition is set
+image layout, `digests.json`, `media.checksums.json`, the staged `lca-cli` binary, and
+(self-contained) the durability `store/` are built into scratch space first, the staged tree is
+measured, and the partition is set
 to the measured payload plus ext4 metadata and free-space headroom, rounded up to a whole MiB, with
 an **8 GiB minimum** floor. The `--usb-size` budget is then evaluated against this final plan and
 the staged tree is copied onto the formatted partition (with a free-space check). Because the
@@ -217,9 +219,10 @@ image closure resolves locally with no registry and no network.
 
 ```console
 <p2 root>/
-  oci-<build-id>/      # OCI image layout + signatures/ subtree (BuildImageLayout)
-  digests.json         # on-media digest manifest (BuildImageLayout)
-  store/               # read-only containers/storage overlay store (this stage)
+  oci-<build-id>/            # OCI image layout + signatures/ subtree (BuildImageLayout)
+  digests.json               # on-media digest manifest (BuildImageLayout)
+  media.checksums.json       # per-partition checksum manifest (see §Media integrity checksums)
+  store/                     # read-only containers/storage overlay store (this stage)
 ```
 
 The installed node's runtime registration is not staged on p2. `lca-cli ibi prepare` copies the
@@ -734,11 +737,72 @@ it on a trusted workstation, hand it off over a trusted channel, and destroy or 
 install is done. install-only media carries no site configuration or pull secret, so its exposure
 is limited to the mirrored image set.
 
+## Media integrity checksums
+
+After each immutable partition's content is finalized during assembly, `create-usb` computes
+a SHA-256 content checksum and records it in a versioned `media.checksums.json` manifest.
+The writable `ibi-status` (p4) partition is deliberately excluded — it is written at
+prepare/reconfigure time and is not part of the reproducible, immutable payload.
+
+The manifest is written in two places:
+
+- **On the media:** at the p2 root (beside `digests.json`) so a technician can verify the
+  stick in the field.
+- **Beside the output:** `<output>.checksums.json` for build-side / CI auditing (best-effort;
+  a write failure is logged but not fatal).
+
+### Schema (version 1)
+
+```json
+{
+  "version": 1,
+  "algorithm": "sha256",
+  "excludes": ["media.checksums.json"],
+  "partitions": [
+    { "label": "p1",             "kind": "iso",         "sha256": "<hex>" },
+    { "label": "ibi-images",     "kind": "oci-layout",  "sha256": "<hex>" },
+    { "label": "cluster-config", "kind": "config-tree", "sha256": "<hex>" }
+  ]
+}
+```
+
+- **`version`** — schema version (currently `1`).
+- **`algorithm`** — hash algorithm (always `sha256`).
+- **`excludes`** — file names excluded from tree-based checksums. The checksum manifest
+  itself (`media.checksums.json`) is always excluded from the p2 hash to avoid a
+  self-referential digest. A verifier must skip these names when re-computing the tree hash.
+- **`partitions`** — ordered per-partition checksums:
+  - `p1` (`iso`): SHA-256 of the customized live ISO file.
+  - `ibi-images` (`oci-layout`): deterministic content checksum of the p2 directory tree
+    (file paths + content, sorted lexicographically, null-byte separated).
+  - `cluster-config` (`config-tree`): same tree checksum for the p3 config tree
+    (self-contained only; omitted for install-only media).
+
+### Partition sets by profile
+
+| Profile | Partitions in manifest |
+| --- | --- |
+| install-only | p1 + ibi-images |
+| self-contained | p1 + ibi-images + cluster-config |
+
+The `ibi-status` (p4) partition is **never** included in any profile.
+
+### Verification
+
+To verify a mounted partition, re-compute the tree hash excluding the files listed in
+the `excludes` field:
+
+```
+checksumTree(mountpoint, manifest.excludes...) == manifest.partitions[i].sha256
+```
+
 ## Media signing (deferred)
 
 Requirement-driven, verifiable **media signing** (so a node can cryptographically verify the media
 it booted before trusting its contents) is **not implemented in this story**. The ISO source is
-fetched over HTTPS and verified by SHA-256 at build time, and the on-media image set is
-digest-pinned, but there is no end-to-end signature over the assembled media itself. Signing is
-tracked as deferred follow-up work; until it lands, media integrity rests on the
-physical-possession trust model above and the build-time digest/sha256 verification.
+fetched over HTTPS and verified by SHA-256 at build time, the on-media image set is
+digest-pinned, and the per-partition checksum manifest (see §Media integrity checksums above)
+enables corruption detection and build repeatability comparison — but there is no end-to-end
+signature over the assembled media itself. Signing is tracked as deferred follow-up work; until
+it lands, media integrity rests on the physical-possession trust model above, the build-time
+digest/sha256 verification, and the per-partition checksum manifest.

@@ -32,15 +32,7 @@ import (
 // expected JSON schema and round-trips (marshal/unmarshal) with version and all fields
 // intact.
 func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
-	manifest := &ChecksumManifest{
-		Version:   checksumManifestVersion,
-		Algorithm: checksumAlgorithm,
-		Partitions: []PartitionChecksum{
-			{Label: "p1", Kind: kindISO, SHA256: validSHA256},
-			{Label: labelIBIImages, Kind: kindOCILayout, SHA256: validSHA256},
-			{Label: labelClusterConfig, Kind: kindConfigTree, SHA256: validSHA256},
-		},
-	}
+	manifest := buildChecksumManifest(ModeSelfContained, validSHA256, validSHA256, validSHA256)
 
 	data, err := marshalChecksumManifest(manifest)
 	require.NoError(t, err)
@@ -50,6 +42,10 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &raw))
 	assert.Equal(t, float64(checksumManifestVersion), raw["version"])
 	assert.Equal(t, checksumAlgorithm, raw["algorithm"])
+	excludes, ok := raw["excludes"].([]interface{})
+	require.True(t, ok, "excludes must be an array")
+	assert.Len(t, excludes, 1)
+	assert.Equal(t, checksumManifestFileName, excludes[0])
 	parts, ok := raw["partitions"].([]interface{})
 	require.True(t, ok, "partitions must be an array")
 	assert.Len(t, parts, 3)
@@ -59,6 +55,8 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &parsed))
 	assert.Equal(t, checksumManifestVersion, parsed.Version)
 	assert.Equal(t, checksumAlgorithm, parsed.Algorithm)
+	require.Len(t, parsed.Excludes, 1)
+	assert.Equal(t, checksumManifestFileName, parsed.Excludes[0])
 	require.Len(t, parsed.Partitions, 3)
 	assert.Equal(t, "p1", parsed.Partitions[0].Label)
 	assert.Equal(t, kindISO, parsed.Partitions[0].Kind)
@@ -325,14 +323,7 @@ func TestComputeAndWriteChecksumsSelfContained(t *testing.T) {
 // TestChecksumManifestDeterministicJSON verifies that the same ChecksumManifest always
 // produces byte-identical JSON, supporting comparison of two builds.
 func TestChecksumManifestDeterministicJSON(t *testing.T) {
-	m := &ChecksumManifest{
-		Version:   checksumManifestVersion,
-		Algorithm: checksumAlgorithm,
-		Partitions: []PartitionChecksum{
-			{Label: "p1", Kind: kindISO, SHA256: "aaa"},
-			{Label: labelIBIImages, Kind: kindOCILayout, SHA256: "bbb"},
-		},
-	}
+	m := buildChecksumManifest(ModeInstallOnly, "aaa", "bbb", "")
 
 	data1, err := marshalChecksumManifest(m)
 	require.NoError(t, err)
@@ -361,4 +352,72 @@ func TestChecksumTreeWithSymlink(t *testing.T) {
 	checksum2, err := checksumTree(root2)
 	require.NoError(t, err)
 	assert.Equal(t, checksum, checksum2, "identical trees with symlinks must produce identical checksums")
+}
+
+// TestChecksumTreeExcludeNames verifies that excludeNames correctly skips the specified
+// files from the hash, so the manifest itself does not influence the p2 checksum.
+func TestChecksumTreeExcludeNames(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "digests.json"), []byte(`{"version":3}`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "data.bin"), []byte("payload"), 0o644))
+
+	// Compute hash without exclude.
+	hashAll, err := checksumTree(root)
+	require.NoError(t, err)
+
+	// Add the manifest file.
+	require.NoError(t, os.WriteFile(filepath.Join(root, checksumManifestFileName), []byte("manifest"), 0o644))
+
+	// Without exclude, the hash changes.
+	hashWithManifest, err := checksumTree(root)
+	require.NoError(t, err)
+	assert.NotEqual(t, hashAll, hashWithManifest, "adding a file must change the hash")
+
+	// With exclude, the hash matches the original (pre-manifest) hash.
+	hashExcluded, err := checksumTree(root, checksumManifestFileName)
+	require.NoError(t, err)
+	assert.Equal(t, hashAll, hashExcluded, "excluding the manifest must reproduce the original hash")
+}
+
+// TestVerificationRoundTrip verifies the end-to-end scenario: after
+// computeAndWriteChecksums writes media.checksums.json into the staging root, a verifier
+// re-computing checksumTree with the documented exclusion gets the same p2 hash recorded
+// in the manifest.
+func TestVerificationRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	outputPath := filepath.Join(dir, "usb.img")
+
+	// Create a fake ISO.
+	isoPath := filepath.Join(dir, "test.iso")
+	require.NoError(t, os.WriteFile(isoPath, []byte("iso-content"), 0o644))
+
+	// Create a fake staging root (p2).
+	stagingRoot := filepath.Join(dir, "staging")
+	require.NoError(t, os.MkdirAll(stagingRoot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingRoot, "digests.json"), []byte(`{"version":3}`), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(stagingRoot, "oci", "blobs"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stagingRoot, "oci", "index.json"), []byte(`{"schemaVersion":2}`), 0o644))
+
+	log := testLogger()
+	err := computeAndWriteChecksums(log, ModeInstallOnly, isoPath, stagingRoot, "", outputPath)
+	require.NoError(t, err)
+
+	// The manifest is now on the staging root — read it.
+	onMediaPath := filepath.Join(stagingRoot, checksumManifestFileName)
+	manifestData, err := os.ReadFile(onMediaPath)
+	require.NoError(t, err)
+
+	var manifest ChecksumManifest
+	require.NoError(t, json.Unmarshal(manifestData, &manifest))
+	require.Len(t, manifest.Excludes, 1, "manifest must document its self-exclusion")
+	assert.Equal(t, checksumManifestFileName, manifest.Excludes[0])
+
+	// A verifier re-computes the p2 tree hash using the documented exclusion.
+	verifierP2, err := checksumTree(stagingRoot, manifest.Excludes...)
+	require.NoError(t, err)
+
+	// The re-computed hash must match the recorded p2 hash.
+	require.Len(t, manifest.Partitions, 2)
+	assert.Equal(t, manifest.Partitions[1].SHA256, verifierP2,
+		"verifier re-computation of p2 must match the recorded hash")
 }
