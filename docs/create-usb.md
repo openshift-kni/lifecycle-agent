@@ -11,7 +11,8 @@ manifest. Two profiles are supported:
 The CLI `lca-cli create-usb --output` path assembles bootable media: it builds the customized
 live ISO, writes it to the front of the image, appends the formatted, labelled data partitions
 after it (the layout below), and populates the `ibi-images` partition with the OCI image layout,
-the on-media `digests.json`, and the staged `lca-cli` binary (self-contained media also carries
+the on-media `digests.json`, the per-partition checksum manifest `media.checksums.json`,
+and the staged `lca-cli` binary (self-contained media also carries
 the read-only durability `store/`). The p3 render / digest-pin / mirror-scan behavior
 (`RenderP3Tree`, run from the `BuildImageLayout` stage) and the OCI image mirroring into
 `ibi-images` are wired into the command. See
@@ -56,8 +57,9 @@ the target stick. The check validates the final apparent size rather than the st
 `--usb-size` disables the check.
 
 The `ibi-images` partition is **sized to its actual payload**, not a fixed reservation: the OCI
-image layout, `digests.json`, the staged `lca-cli` binary, and (self-contained) the durability
-`store/` are built into scratch space first, the staged tree is measured, and the partition is set
+image layout, `digests.json`, `media.checksums.json`, the staged `lca-cli` binary, and
+(self-contained) the durability `store/` are built into scratch space first, the staged tree is
+measured, and the partition is set
 to the measured payload plus ext4 metadata and free-space headroom, rounded up to a whole MiB, with
 an **8 GiB minimum** floor. The `--usb-size` budget is then evaluated against this final plan and
 the staged tree is copied onto the formatted partition (with a free-space check). Because the
@@ -217,9 +219,10 @@ image closure resolves locally with no registry and no network.
 
 ```console
 <p2 root>/
-  oci-<build-id>/      # OCI image layout + signatures/ subtree (BuildImageLayout)
-  digests.json         # on-media digest manifest (BuildImageLayout)
-  store/               # read-only containers/storage overlay store (this stage)
+  oci-<build-id>/            # OCI image layout + signatures/ subtree (BuildImageLayout)
+  digests.json               # on-media digest manifest (BuildImageLayout)
+  media.checksums.json       # per-partition checksum manifest (see §Media integrity checksums)
+  store/                     # read-only containers/storage overlay store (this stage)
 ```
 
 The installed node's runtime registration is not staged on p2. `lca-cli ibi prepare` copies the
@@ -734,11 +737,132 @@ it on a trusted workstation, hand it off over a trusted channel, and destroy or 
 install is done. install-only media carries no site configuration or pull secret, so its exposure
 is limited to the mirrored image set.
 
+## Media integrity checksums
+
+After each immutable partition's content is finalized during assembly, `create-usb` computes
+a SHA-256 content checksum and records it in a versioned `media.checksums.json` manifest.
+The writable `ibi-status` (p4) partition is deliberately excluded — it is written at
+prepare/reconfigure time and is not part of the reproducible, immutable payload.
+
+The manifest is written in two places:
+
+- **On the media:** at the p2 root (beside `digests.json`) so a technician can verify the
+  stick in the field.
+- **Beside the output:** `<output>.checksums.json` for build-side / CI auditing (best-effort;
+  a write failure is logged but not fatal).
+
+### Schema (version 1)
+
+```json
+{
+  "version": 1,
+  "algorithm": "sha256",
+  "excludes": ["media.checksums.json", "digests.json"],
+  "normalizations": ["oci-prefix:oci-layout", "content:digests-json:oci-layout-path"],
+  "digest_manifest_sha256": "<hex>",
+  "partitions": [
+    { "label": "p1",             "kind": "iso",         "sha256": "<hex>" },
+    { "label": "ibi-images",     "kind": "oci-layout",  "sha256": "<hex>" },
+    { "label": "cluster-config", "kind": "config-tree", "sha256": "<hex>" }
+  ]
+}
+```
+
+- **`version`** — schema version (currently `1`).
+- **`algorithm`** — hash algorithm (always `sha256`).
+- **`excludes`** — file names excluded from all tree-based checksums at the tree root.
+  These rules are applied uniformly to every tree-based partition checksum (`ibi-images`
+  and `cluster-config`). `media.checksums.json` is excluded to avoid a self-referential
+  digest; `digests.json` is excluded from tree checksums because it contains the ephemeral
+  OCI-layout directory name from `MkdirTemp` — its integrity is covered separately by the
+  `digest_manifest_sha256` field (see below). A verifier must skip these names when
+  re-computing any tree hash.
+- **`normalizations`** — transformation rules applied during checksum computation, listed
+  so a verifier can reproduce the hash. These rules are applied uniformly to all tree-based
+  partition checksums:
+  - `oci-prefix:oci-layout` — replaces top-level directory names matching the `oci-`
+    prefix (the random `MkdirTemp` suffix, e.g. `oci-abc123/`) with the deterministic
+    `oci-layout/` before hashing.
+  - `content:digests-json:oci-layout-path` — (for `digest_manifest_sha256` only) replaces
+    the `ociLayoutPath` JSON field value in `digests.json` with `oci-layout` before
+    hashing.
+- **`digest_manifest_sha256`** — SHA-256 of the on-media `digests.json` after content
+  normalization (replacing the ephemeral `ociLayoutPath` value with `oci-layout`). This
+  provides integrity coverage for the central digest manifest despite its exclusion from
+  the partition tree hash. A verifier normalizes the `ociLayoutPath` JSON field to
+  `oci-layout`, re-serializes with sorted keys, and hashes the result.
+- **`partitions`** — ordered per-partition checksums:
+  - `p1` (`iso`): SHA-256 of the customized live ISO file.
+  - `ibi-images` (`oci-layout`): deterministic content checksum of the p2 directory tree.
+    Uses per-file content hashing (Merkle-style): each file's content is hashed individually,
+    and the tree hash combines sorted `(path, type_tag, content_digest)` tuples. This
+    eliminates structural ambiguity from NUL bytes in binary file content. The `excludes`
+    and `normalizations` rules are applied.
+  - `cluster-config` (`config-tree`): same tree checksum algorithm for the p3 config tree
+    (self-contained only; omitted for install-only media). The same `excludes` and
+    `normalizations` rules are applied for consistency, even when they are no-ops for p3.
+
+### Tree hash algorithm
+
+The tree checksum uses per-file content hashing to avoid structural ambiguity. For each
+non-directory entry (sorted by normalized path), a per-file SHA-256 is computed and
+included in the running tree hash as a fixed-length hex string:
+
+```
+tree_hash = sha256(
+  for each entry sorted by normalized_path:
+    normalized_path \x00 TYPE_TAG \x00 hex(sha256(content)) \x00
+)
+```
+
+Entry types and their content:
+- **Regular files** (`file`): `sha256(file_content)`
+- **Symlinks** (`symlink`): `sha256(target_path)`
+- **Device nodes** (`dev`): `sha256(type_string:rdev)`
+- **Other special files** (`special`): `sha256(type_string)`
+
+Directories are not represented in the hash stream — the checksum captures only file
+content and structure. Empty directories and directory-only differences do not affect the
+checksum. This is intentional: the repeatability and integrity guarantees depend on file
+content, not directory metadata.
+
+### Partition sets by profile
+
+| Profile | Partitions in manifest |
+| --- | --- |
+| install-only | p1 + ibi-images |
+| self-contained | p1 + ibi-images + cluster-config |
+
+The `ibi-status` (p4) partition is **never** included in any profile.
+
+### Verification
+
+To verify a mounted partition, re-compute the tree hash using the exclusions and
+normalizations recorded in the manifest:
+
+```
+checksumTreeNormalized(mountpoint, normalizeFromRules(manifest.normalizations), manifest.excludes...) == manifest.partitions[i].sha256
+```
+
+The `normalizations` field tells the verifier which path transforms to apply — currently
+`oci-prefix:oci-layout` (replace top-level `oci-*` directory names with `oci-layout`).
+The `excludes` field lists root-level file names to skip. Both must be applied to reproduce
+the recorded checksum.
+
+To verify `digests.json` separately, normalize its `ociLayoutPath` JSON field to
+`oci-layout`, re-serialize with sorted keys, and compare:
+
+```
+sha256(normalizeDigestManifest(readFile("digests.json"))) == manifest.digest_manifest_sha256
+```
+
 ## Media signing (deferred)
 
 Requirement-driven, verifiable **media signing** (so a node can cryptographically verify the media
 it booted before trusting its contents) is **not implemented in this story**. The ISO source is
-fetched over HTTPS and verified by SHA-256 at build time, and the on-media image set is
-digest-pinned, but there is no end-to-end signature over the assembled media itself. Signing is
-tracked as deferred follow-up work; until it lands, media integrity rests on the
-physical-possession trust model above and the build-time digest/sha256 verification.
+fetched over HTTPS and verified by SHA-256 at build time, the on-media image set is
+digest-pinned, and the per-partition checksum manifest (see §Media integrity checksums above)
+enables corruption detection and build repeatability comparison — but there is no end-to-end
+signature over the assembled media itself. Signing is tracked as deferred follow-up work; until
+it lands, media integrity rests on the physical-possession trust model above, the build-time
+digest/sha256 verification, and the per-partition checksum manifest.

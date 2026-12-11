@@ -104,8 +104,10 @@ image (LBA 0)** so the ISO's own DOS/MBR table and EFI boot entries are preserve
 appends the formatted, labelled data partitions after it. `--lca-image` is **required** for
 assembly. `--write-device` remains deferred: the only target is a sparse `.img`. The
 `ibi-images` partition is populated with the OCI image layout, the on-media `digests.json`,
-and the staged `lca-cli` binary (self-contained media also carries the read-only durability
-`store/`); the `ibi-status` partition ships empty (its runtime records are written on-node).
+the per-partition checksum manifest `media.checksums.json`, and the staged `lca-cli` binary
+(self-contained media also carries the read-only durability `store/`); a build-side copy
+(`<output>.checksums.json`) is also written beside the output for CI auditing. The
+`ibi-status` partition ships empty (its runtime records are written on-node).
 The `ibi-images` partition is **sized to its measured payload** (staged into scratch, measured,
 then set to that payload plus ext4 metadata and free-space headroom, with an 8 GiB minimum), so
 an oversized payload fails the `--usb-size` budget at planning time with a clear size error rather
@@ -147,7 +149,7 @@ fixed-size:
 | Role | Filesystem label | FS | Size | Modes | Content today |
 | --- | --- | --- | --- | --- | --- |
 | live ISO | — (ISO9660/EFI) | — | ISO size | both | The verified, ignition-customized bootable RHCOS live ISO at LBA 0 |
-| images | `ibi-images` | ext4 | payload-derived (≥ 8 GiB) | both | OCI image layout + `digests.json`, the staged `lca-cli` binary, and (self-contained) the read-only durability `store/` |
+| images | `ibi-images` | ext4 | payload-derived (≥ 8 GiB) | both | OCI image layout + `digests.json` + `media.checksums.json`, the staged `lca-cli` binary, and (self-contained) the read-only durability `store/` |
 | config | `cluster-config` | ext4 | 256 MiB | self-contained only | Rendered `/opt/openshift` config tree (empty if none supplied) |
 | status | `ibi-status` | ext4 | 64 MiB | both | Empty (runtime records written on-node by CNF-27163) |
 
