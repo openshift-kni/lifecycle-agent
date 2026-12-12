@@ -348,7 +348,8 @@ func (h *BRHandler) writeRestoreGroup(groupDir, groupDirName string, bucket []co
 			data, err := k8syaml.Marshal(resource.Object)
 			if err != nil {
 				bt.FailedBackups = append(bt.FailedBackups, c.spec.Name)
-				return nil, fmt.Errorf("failed to marshal resource: %w", err)
+				return nil, NewBRFailedError("Backup",
+					fmt.Sprintf("failed to marshal resource: %s", err.Error()))
 			}
 
 			ns := resource.GetNamespace()
@@ -521,7 +522,7 @@ func (h *BRHandler) fetchResources(ctx context.Context, spec BackupSpec) ([]*uns
 	// Always include the Namespace objects for the included namespaces so they
 	// are recreated (in wave 0) before their contained resources during restore,
 	// regardless of whether the apply-label annotation is used.
-	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
+	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: namespacesResource}
 	for _, ns := range spec.IncludedNamespaces {
 		nsObj, err := h.getResourceWithRetry(ctx, h.DynamicClient.Resource(nsGVR), ns)
 		if err != nil {
@@ -889,7 +890,8 @@ func writeGroupRestoreConfig(groupDir, groupDirName string, entries []groupResto
 
 	data, err := json.Marshal(cfg)
 	if err != nil {
-		return "", fmt.Errorf("failed to marshal restore config: %w", err)
+		return "", NewBRFailedError("Backup",
+			fmt.Sprintf("failed to marshal restore config: %s", err.Error()))
 	}
 
 	cfgPath := filepath.Join(groupDir, restoreConfigFileName)

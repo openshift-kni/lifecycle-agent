@@ -19,6 +19,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,6 +47,19 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
+
+// retryableValidationError wraps a BackupContent validation failure encountered while
+// validating the IBU spec so handlePrep requeues instead of terminally failing Prep. At
+// Prep every BackupContent error requeues — a validation finding as well as a
+// discovery/API error (transient or not) — because BackupContent is re-validated
+// terminally at Upgrade pre-pivot and a misconfiguration can still be corrected before
+// then. Other IBU-spec validation errors are not wrapped in this type and fail Prep.
+type retryableValidationError struct {
+	err error
+}
+
+func (e *retryableValidationError) Error() string { return e.err.Error() }
+func (e *retryableValidationError) Unwrap() error { return e.err }
 
 func GetSeedImage(c client.Client, ctx context.Context, ibu *ibuv1.ImageBasedUpgrade, log logr.Logger, ops ops.Execute) error {
 	// Use cluster wide pull-secret by default
@@ -435,15 +449,23 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 
 	// Validate backup configmaps if provided. OADPContent is deprecated (replaced by
 	// spec.backupContent) but still honoured for backward compatibility, now backed by
-	// the local backup/restore mechanism instead of the OADP operator. Prep-time
-	// validation of spec.backupContent CRs is tracked separately in CNF-28671; this
-	// story wires only the pre-pivot read and the missing-at-pre-pivot terminal
-	// failure (in StartBackup).
+	// the local backup/restore mechanism instead of the OADP operator.
 	//nolint:staticcheck // SA1019: OADPContent is deprecated but still honoured for backward compatibility
 	oadpContent := ibu.Spec.OADPContent
 	if len(oadpContent) != 0 {
 		if err := r.BackupRestore.ValidateBackupConfigmaps(ctx, oadpContent); err != nil {
 			return fmt.Errorf("failed to validate backup configmaps: %w", err)
+		}
+	}
+
+	// Validate spec.backupContent (read-only) so misconfiguration is caught during
+	// Prep, before the upgrade window. At Prep validation is non-terminal: any error — a
+	// validation finding or a discovery/API failure — is wrapped as retryable so Prep
+	// requeues rather than failing. BackupContent is re-validated terminally at Upgrade
+	// pre-pivot, so a misconfiguration can still be corrected before then.
+	if len(ibu.Spec.BackupContent) != 0 {
+		if err := r.BackupRestore.ValidateBackupContent(ctx, ibu.Spec.BackupContent); err != nil {
+			return &retryableValidationError{err: fmt.Errorf("error validating backup content: %w", err)}
 		}
 	}
 
@@ -561,6 +583,19 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 
 			r.Log.Info("Validating IBU spec")
 			if err := r.validateIBUSpec(ctx, ibu); err != nil {
+				// A BackupContent validation error (a finding or a discovery/API
+				// failure) must requeue rather than terminally fail Prep, since
+				// BackupContent is re-validated at Upgrade pre-pivot and a misconfiguration
+				// can still be corrected before then. Surface the detail in the Prep
+				// condition so the user sees why it is retrying. Every other validation error
+				// is a configuration error and fails Prep without requeue.
+				var retryable *retryableValidationError
+				if errors.As(err, &retryable) {
+					msg := fmt.Sprintf("Validating IBU spec, will retry: %s", err.Error())
+					r.Log.Info(msg)
+					utils.SetPrepStatusInProgress(ibu, msg)
+					return requeueWithError(fmt.Errorf("retryable error validating IBU spec, will retry: %w", err))
+				}
 				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate IBU spec: %s", err.Error()), ibu)
 			}
 
@@ -653,6 +688,38 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 	return prepSuccessDoNotRequeue(r.Log, ibu)
 }
 
+// maxBackupContentNamesLen bounds the validated-BackupContent name list rendered
+// into the PrepCompleted condition message. A condition message accepts at most
+// 32768 characters and spec.backupContent has no maxItems, so without a bound a
+// large list could exceed the limit and the API would reject the status write. The
+// bound leaves ample room for the rest of the message.
+const maxBackupContentNamesLen = 8192
+
+// joinNamesBounded joins names with ", " but keeps the result within maxLen,
+// appending a "(and N more)" summary when the full list would not fit, so the
+// PrepCompleted condition message stays within the condition message limit.
+func joinNamesBounded(names []string, maxLen int) string {
+	full := strings.Join(names, ", ")
+	if len(full) <= maxLen {
+		return full
+	}
+	var b strings.Builder
+	included := 0
+	for _, n := range names {
+		// Reserve room for the trailing summary.
+		if b.Len()+len(n)+2 > maxLen-64 {
+			break
+		}
+		if b.Len() > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(n)
+		included++
+	}
+	fmt.Fprintf(&b, " (and %d more)", len(names)-included)
+	return b.String()
+}
+
 // prepInProgressRequeue helper function to stop everything when fail detected
 func prepFailDoNotRequeue(log logr.Logger, msg string, ibu *ibuv1.ImageBasedUpgrade) (ctrl.Result, error) {
 	log.Error(fmt.Errorf("prep stage failed"), msg)
@@ -663,8 +730,27 @@ func prepFailDoNotRequeue(log logr.Logger, msg string, ibu *ibuv1.ImageBasedUpgr
 // prepInProgressRequeue helper function when everything is a success at the end
 func prepSuccessDoNotRequeue(log logr.Logger, ibu *ibuv1.ImageBasedUpgrade) (ctrl.Result, error) {
 	msg := "Prep stage completed successfully"
+
+	// Report the validated application backup source so the status reflects what
+	// Prep checked. When neither source is configured, say so explicitly rather
+	// than implying a backup will run.
+	//nolint:staticcheck // SA1019: OADPContent is deprecated but still honoured for backward compatibility
+	switch {
+	case len(ibu.Spec.BackupContent) != 0:
+		names := make([]string, 0, len(ibu.Spec.BackupContent))
+		for _, ref := range ibu.Spec.BackupContent {
+			names = append(names, ref.Name)
+		}
+		msg = fmt.Sprintf("%s; validated BackupContent: %s", msg, joinNamesBounded(names, maxBackupContentNamesLen))
+	case len(ibu.Spec.OADPContent) == 0:
+		msg = fmt.Sprintf("%s; no application backup configured", msg)
+	}
+
+	// Surface the extramanifest validation warning via its recorded annotation
+	// without failing Prep. BackupContent validation has no warnings: it is terminal
+	// in both stages, so a valid BackupContent reaches here with nothing to report.
 	if _, exists := ibu.GetAnnotations()[extramanifest.ValidationWarningAnnotation]; exists {
-		msg = fmt.Sprintf("Prep stage completed with extramanifests validation warning. Please check the annotation '%s' for details.", extramanifest.ValidationWarningAnnotation)
+		msg = fmt.Sprintf("%s. Extramanifests validation warning, check the annotation '%s' for details.", msg, extramanifest.ValidationWarningAnnotation)
 	}
 
 	log.Info(msg)
