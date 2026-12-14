@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -32,6 +33,7 @@ const (
 	defaultRegistriesConfFile = "/etc/containers/registries.conf"
 	rhcosOstreeIndex          = 1
 	rhcosOstreePath           = "ostree/deploy/rhcos"
+	bootOstreePath            = "boot/ostree"
 
 	// closureStoreDriver is the containers-storage graph driver used when opening
 	// the installed stateroot's store to import the image closure into. It matches
@@ -68,6 +70,11 @@ var (
 		return prep.VerifySeedOSTree(logr.Logger{}, i.ops, i.ostreeClient, i.config.SeedImage)
 	}
 )
+
+// rhcosBootDirRegex matches the /boot/ostree directory of the rhcos stateroot written by
+// coreos-installer: "rhcos-<boot checksum>". The seed stateroot is "rhcos_<version>", so its
+// "rhcos_<version>-<boot checksum>" directory never matches.
+var rhcosBootDirRegex = regexp.MustCompile(`^rhcos-[0-9a-f]{64}$`)
 
 type IBIPrepare struct {
 	log             *logrus.Logger
@@ -968,6 +975,9 @@ func (i *IBIPrepare) cleanupRhcosSysroot() error {
 	if err := i.ostreeClient.Undeploy(rhcosOstreeIndex); err != nil {
 		return fmt.Errorf("failed to undeploy sysroot written by coreos installer command with index %d: %w", 1, err)
 	}
+	if err := i.removeRhcosBootEntries(); err != nil {
+		return fmt.Errorf("failed to remove rhcos boot entries: %w", err)
+	}
 	// We set hardcoded value here cause we know exact path for written sysroot
 	rhcosysrootPath := filepath.Join(common.OstreeDeployPathPrefix, rhcosOstreePath)
 	if _, err := os.Stat(rhcosysrootPath); err != nil {
@@ -976,6 +986,36 @@ func (i *IBIPrepare) cleanupRhcosSysroot() error {
 	}
 	if _, err := i.ops.RunBashInHostNamespace("rm", "-rf", rhcosysrootPath); err != nil {
 		return fmt.Errorf("removing sysroot %s failed: %w", rhcosysrootPath, err)
+	}
+	return nil
+}
+
+// removeRhcosBootEntries removes the kernel and initramfs of the rhcos stateroot written by
+// coreos-installer from /boot/ostree.
+// ostree keeps a /boot/ostree/<stateroot>-<boot checksum> directory for as long as any
+// deployment has that boot checksum, whatever its stateroot. When the seed has the same kernel
+// and initramfs as the RHCOS written by coreos-installer, the undeploy leaves
+// rhcos-<boot checksum> behind and nothing removes it later, so /boot starts with one set
+// that no deployment uses.
+func (i *IBIPrepare) removeRhcosBootEntries() error {
+	bootOstreeDir := filepath.Join(common.OstreeDeployPathPrefix, bootOstreePath)
+	entries, err := os.ReadDir(common.PathOutsideChroot(bootOstreeDir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			i.log.Warnf("%s doesn't exists but it was expected", bootOstreeDir)
+			return nil
+		}
+		return fmt.Errorf("failed to list %s: %w", bootOstreeDir, err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !rhcosBootDirRegex.MatchString(entry.Name()) {
+			continue
+		}
+		rhcosBootDir := filepath.Join(bootOstreeDir, entry.Name())
+		i.log.Infof("Removing %s left by the sysroot written by coreos installer command", rhcosBootDir)
+		if _, err := i.ops.RunBashInHostNamespace("rm", "-rf", rhcosBootDir); err != nil {
+			return fmt.Errorf("removing %s failed: %w", rhcosBootDir, err)
+		}
 	}
 	return nil
 }

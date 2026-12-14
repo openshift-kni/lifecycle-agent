@@ -357,6 +357,101 @@ func TestCleanupRhcosSysroot(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+func TestCleanupRhcosSysrootBootEntries(t *testing.T) {
+	const bootCsum = "a5a2249251aaf43ab60eb7c86436474d574c42b84971780a14699ab77ed5c36a"
+	otherBootCsum := strings.Repeat("b", 64)
+	rhcosBootDir := "rhcos-" + bootCsum
+	seedBootDir := "rhcos_5.1.0_ec.3-" + bootCsum
+
+	testcases := []struct {
+		name string
+		// dirs and files are created under <prefix>/boot/ostree; nil dirs means boot/ostree itself is missing
+		dirs    []string
+		files   []string
+		removed []string
+		rmError bool
+		// rhcosSysroot creates <prefix>/ostree/deploy/rhcos, which must be removed as well
+		rhcosSysroot bool
+	}{
+		{
+			name:         "rhcos boot dir with the same checksum as the seed is removed, seed boot dir is kept",
+			dirs:         []string{rhcosBootDir, seedBootDir},
+			removed:      []string{rhcosBootDir},
+			rhcosSysroot: true,
+		},
+		{
+			name: "rhcos boot dir already removed by ostree, nothing to remove",
+			dirs: []string{seedBootDir},
+		},
+		{
+			name: "only names of stateroot rhcos followed by a boot checksum are removed",
+			dirs: []string{
+				rhcosBootDir,
+				"rhcos-" + otherBootCsum,
+				seedBootDir,
+				"rhcos_192-168-128-80-" + bootCsum,
+				"rhcos-" + bootCsum[:63],
+				"rhcos-" + bootCsum + "0",
+				"rhcos-" + strings.ToUpper(bootCsum),
+				"fedora-" + bootCsum,
+			},
+			removed: []string{rhcosBootDir, "rhcos-" + otherBootCsum},
+		},
+		{
+			name:  "a file is not removed",
+			dirs:  []string{seedBootDir},
+			files: []string{rhcosBootDir},
+		},
+		{
+			name: "boot/ostree is missing, we still should succeed",
+		},
+		{
+			name:    "failed to remove rhcos boot dir",
+			dirs:    []string{rhcosBootDir, seedBootDir},
+			removed: []string{rhcosBootDir},
+			rmError: true,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			mockOps := ops.NewMockOps(ctrl)
+			ostreeClientMock := ostreeclient.NewMockIClient(ctrl)
+			ibi := NewIBIPrepare(&logrus.Logger{}, mockOps, nil, ostreeClientMock, nil, &ibiconfig.IBIPrepareConfig{})
+			tmpDir := t.TempDir()
+			origPrefix := common.OstreeDeployPathPrefix
+			t.Cleanup(func() { common.OstreeDeployPathPrefix = origPrefix })
+			common.OstreeDeployPathPrefix = tmpDir
+
+			bootOstreeDir := filepath.Join(tmpDir, bootOstreePath)
+			for _, dir := range tc.dirs {
+				assert.NoError(t, os.MkdirAll(filepath.Join(bootOstreeDir, dir), 0o700))
+			}
+			for _, file := range tc.files {
+				assert.NoError(t, os.WriteFile(filepath.Join(bootOstreeDir, file), nil, 0o600))
+			}
+
+			// The mock controller is strict: removing anything not listed in tc.removed fails the test.
+			var rmErr error
+			if tc.rmError {
+				rmErr = fmt.Errorf("dummy")
+			}
+			ostreeClientMock.EXPECT().Undeploy(rhcosOstreeIndex).Return(nil).Times(1)
+			for _, dir := range tc.removed {
+				mockOps.EXPECT().RunBashInHostNamespace("rm", "-rf", filepath.Join(bootOstreeDir, dir)).Return("", rmErr).Times(1)
+			}
+			if tc.rhcosSysroot {
+				assert.NoError(t, os.MkdirAll(filepath.Join(tmpDir, rhcosOstreePath), 0o700))
+				mockOps.EXPECT().RunBashInHostNamespace("rm", "-rf", filepath.Join(tmpDir, rhcosOstreePath)).Return("", nil).Times(1)
+			}
+
+			err := ibi.cleanupRhcosSysroot()
+			assert.Equal(t, tc.rmError, err != nil)
+		})
+	}
+}
+
 // --- Disconnected offline image-sourcing tests (CNF-27161) ---
 
 const (
