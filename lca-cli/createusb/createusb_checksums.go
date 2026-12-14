@@ -101,10 +101,12 @@ type ChecksumManifest struct {
 	// cluster-config). Currently media.checksums.json is excluded to avoid a
 	// self-referential digest.
 	Excludes []string `json:"excludes,omitempty"`
-	// Normalizations lists path normalization rules applied during all tree-based
-	// checksums so a verifier can reproduce the hash. Each entry is a rule identifier;
-	// the verifier must apply the same normalizations when re-computing the tree hash.
-	// These rules are applied uniformly to every tree-based partition checksum.
+	// Normalizations lists all normalization rules used anywhere in the manifest so a
+	// verifier can reproduce every recorded hash. Rules are of two kinds:
+	//   - Path normalizations (e.g. "oci-prefix:oci-layout") are applied during tree-based
+	//     partition checksums (ibi-images and cluster-config).
+	//   - Content normalizations (e.g. "content:digests-json:oci-layout-path") are applied
+	//     only when computing DigestManifestSHA256, not tree checksums.
 	Normalizations []string `json:"normalizations,omitempty"`
 	// DigestManifestSHA256 is the SHA-256 of the on-media digests.json after content
 	// normalization (replacing the ephemeral oci-* directory name in the ociLayoutPath
@@ -112,7 +114,7 @@ type ChecksumManifest struct {
 	// digests.json even though it is excluded from the p2 tree hash. A verifier must
 	// normalize the ociLayoutPath field to "oci-layout" before hashing to reproduce
 	// this value. Empty when digests.json is absent.
-	DigestManifestSHA256 string `json:"digest_manifest_sha256,omitempty"`
+	DigestManifestSHA256 string `json:"digestManifestSha256,omitempty"`
 	// Partitions is the ordered set of per-partition checksums.
 	Partitions []PartitionChecksum `json:"partitions"`
 }
@@ -128,20 +130,11 @@ type PartitionChecksum struct {
 }
 
 // checksumFile computes the SHA-256 of a single file's content and returns the
-// hex-encoded digest string. It streams the file content through the hash to avoid
-// loading large files (e.g. the RHCOS live ISO) entirely into memory.
+// hex-encoded digest string. It delegates to hashFileContent, which streams
+// the file content through the hash to avoid loading large files (e.g. the
+// RHCOS live ISO) entirely into memory.
 func checksumFile(path string) (string, error) {
-	f, err := os.Open(filepath.Clean(path))
-	if err != nil {
-		return "", fmt.Errorf("opening %q for checksum: %w", path, err)
-	}
-	defer func() { _ = f.Close() }()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", fmt.Errorf("reading %q for checksum: %w", path, err)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hashFileContent(path)
 }
 
 // checksumTree computes a deterministic SHA-256 content checksum of a directory tree,
@@ -496,10 +489,9 @@ func computeAndWriteChecksums(log *logrus.Logger, mode Mode, isoPath, stagingRoo
 	// with identical image content produce the same checksum.
 	digestManifestChecksum, err := checksumDigestManifest(stagingRoot)
 	if err != nil {
-		// Not fatal — digests.json may legitimately be absent in test setups.
-		log.WithError(err).Warn("create-usb: could not compute digest manifest checksum")
-		digestManifestChecksum = ""
-	} else if digestManifestChecksum != "" {
+		return fmt.Errorf("computing digest manifest checksum: %w", err)
+	}
+	if digestManifestChecksum != "" {
 		log.Infof("create-usb: digests.json normalized checksum: %s", digestManifestChecksum)
 	}
 

@@ -759,7 +759,7 @@ The manifest is written in two places:
   "algorithm": "sha256",
   "excludes": ["media.checksums.json", "digests.json"],
   "normalizations": ["oci-prefix:oci-layout", "content:digests-json:oci-layout-path"],
-  "digest_manifest_sha256": "<hex>",
+  "digestManifestSha256": "<hex>",
   "partitions": [
     { "label": "p1",             "kind": "iso",         "sha256": "<hex>" },
     { "label": "ibi-images",     "kind": "oci-layout",  "sha256": "<hex>" },
@@ -775,18 +775,19 @@ The manifest is written in two places:
   and `cluster-config`). `media.checksums.json` is excluded to avoid a self-referential
   digest; `digests.json` is excluded from tree checksums because it contains the ephemeral
   OCI-layout directory name from `MkdirTemp` — its integrity is covered separately by the
-  `digest_manifest_sha256` field (see below). A verifier must skip these names when
+  `digestManifestSha256` field (see below). A verifier must skip these names when
   re-computing any tree hash.
-- **`normalizations`** — transformation rules applied during checksum computation, listed
-  so a verifier can reproduce the hash. These rules are applied uniformly to all tree-based
-  partition checksums:
-  - `oci-prefix:oci-layout` — replaces top-level directory names matching the `oci-`
-    prefix (the random `MkdirTemp` suffix, e.g. `oci-abc123/`) with the deterministic
-    `oci-layout/` before hashing.
-  - `content:digests-json:oci-layout-path` — (for `digest_manifest_sha256` only) replaces
-    the `ociLayoutPath` JSON field value in `digests.json` with `oci-layout` before
-    hashing.
-- **`digest_manifest_sha256`** — SHA-256 of the on-media `digests.json` after content
+- **`normalizations`** — all normalization rules used anywhere in the manifest, listed so a
+  verifier can reproduce every recorded hash. Rules are of two kinds — path normalizations
+  (applied during tree-based partition checksums) and content normalizations (applied only
+  when computing `digestManifestSha256`):
+  - `oci-prefix:oci-layout` — (**path normalization**, applied to tree checksums) replaces
+    top-level directory names matching the `oci-` prefix (the random `MkdirTemp` suffix,
+    e.g. `oci-abc123/`) with the deterministic `oci-layout/` before hashing.
+  - `content:digests-json:oci-layout-path` — (**content normalization**, applied to
+    `digestManifestSha256` only) replaces the `ociLayoutPath` JSON field value in
+    `digests.json` with `oci-layout` before hashing.
+- **`digestManifestSha256`** — SHA-256 of the on-media `digests.json` after content
   normalization (replacing the ephemeral `ociLayoutPath` value with `oci-layout`). This
   provides integrity coverage for the central digest manifest despite its exclusion from
   the partition tree hash. A verifier normalizes the `ociLayoutPath` JSON field to
@@ -797,10 +798,11 @@ The manifest is written in two places:
     Uses per-file content hashing (Merkle-style): each file's content is hashed individually,
     and the tree hash combines sorted `(path, type_tag, content_digest)` tuples. This
     eliminates structural ambiguity from NUL bytes in binary file content. The `excludes`
-    and `normalizations` rules are applied.
+    and path normalizations (e.g. `oci-prefix:oci-layout`) are applied; content
+    normalizations are not used for tree checksums.
   - `cluster-config` (`config-tree`): same tree checksum algorithm for the p3 config tree
-    (self-contained only; omitted for install-only media). The same `excludes` and
-    `normalizations` rules are applied for consistency, even when they are no-ops for p3.
+    (self-contained only; omitted for install-only media). The same `excludes` and path
+    normalizations are applied for consistency, even when they are no-ops for p3.
 
 ### Tree hash algorithm
 
@@ -853,7 +855,7 @@ To verify `digests.json` separately, normalize its `ociLayoutPath` JSON field to
 `oci-layout`, re-serialize with sorted keys, and compare:
 
 ```
-sha256(normalizeDigestManifest(readFile("digests.json"))) == manifest.digest_manifest_sha256
+sha256(normalizeDigestManifest(readFile("digests.json"))) == manifest.digestManifestSha256
 ```
 
 ## Media signing (deferred)

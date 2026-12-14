@@ -53,8 +53,8 @@ func TestChecksumManifestSchemaRoundTrips(t *testing.T) {
 	assert.Len(t, normalizations, 2, "must include both oci-prefix and content normalization rules")
 	assert.Equal(t, ociLayoutNormalizationRule, normalizations[0])
 	assert.Equal(t, digestManifestNormRule, normalizations[1])
-	// Verify digest_manifest_sha256 is present.
-	assert.Equal(t, validSHA256, raw["digest_manifest_sha256"])
+	// Verify digestManifestSha256 is present.
+	assert.Equal(t, validSHA256, raw["digestManifestSha256"])
 	parts, ok := raw["partitions"].([]interface{})
 	require.True(t, ok, "partitions must be an array")
 	assert.Len(t, parts, 3)
@@ -239,9 +239,11 @@ func TestRepeatability(t *testing.T) {
 		checksumManifestFileName, digestManifestFileName)
 	require.NoError(t, err)
 
-	p3C1, err := checksumTree(p3a)
+	p3C1, err := checksumTreeNormalized(p3a, normalizeOCILayoutPrefix,
+		checksumManifestFileName, digestManifestFileName)
 	require.NoError(t, err)
-	p3C2, err := checksumTree(p3b)
+	p3C2, err := checksumTreeNormalized(p3b, normalizeOCILayoutPrefix,
+		checksumManifestFileName, digestManifestFileName)
 	require.NoError(t, err)
 
 	assert.Equal(t, isoC1, isoC2, "ISO checksums must be identical for identical content")
