@@ -408,6 +408,35 @@ func TestImageBasedUpgradeReconciler_prePivot(t *testing.T) {
 			},
 		},
 		{
+			name: "PV reclaim-policy patch failure is terminal, no requeue",
+			args: args{
+				ibu: ibuv1.ImageBasedUpgrade{
+					Spec: ibuv1.ImageBasedUpgradeSpec{
+						OADPContent: []ibuv1.ConfigMapRef{{Name: "test-cm"}},
+					},
+				},
+			},
+			getPatchPVsReclaimPolicyReturn: func() error {
+				return fmt.Errorf("patch boom")
+			},
+			want:    doNotRequeue(),
+			wantErr: assert.NoError,
+			wantConditions: []metav1.Condition{
+				{
+					Type:    string(utils.ConditionTypes.UpgradeCompleted),
+					Reason:  string(utils.ConditionReasons.Failed),
+					Status:  metav1.ConditionFalse,
+					Message: utils.UpgradeFailed,
+				},
+				{
+					Type:    string(utils.ConditionTypes.UpgradeInProgress),
+					Reason:  string(utils.ConditionReasons.Failed),
+					Status:  metav1.ConditionFalse,
+					Message: "failed to patch LVMS PVs with Retain as persistentVolumeReclaimPolicy: patch boom",
+				},
+			},
+		},
+		{
 			name: "ExportExtraManifestToDir with any error",
 			args: args{
 				ibu: ibuv1.ImageBasedUpgrade{

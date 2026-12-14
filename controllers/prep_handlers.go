@@ -502,6 +502,31 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 	return nil
 }
 
+// handleValidateIBUSpecError maps a validateIBUSpec failure onto the Prep result.
+//
+// A retryable BackupContent validation error (a finding or a discovery/API failure)
+// must requeue rather than terminally fail Prep, since BackupContent is re-validated at
+// Upgrade pre-pivot and a misconfiguration can still be corrected before then. The detail
+// is surfaced in the Prep in-progress condition so the user sees why it is retrying, and
+// Prep is kept in progress (not failed). The requeue uses a fixed health-check interval
+// rather than returning the error (which would hand control to controller-runtime's
+// exponential backoff): that backoff grows unbounded, so an admin who fixes the
+// BackupContent CRs could wait a long time before the reconciler notices. The full error
+// is already visible in the condition message, so there is no need to also log it via the
+// error return.
+//
+// Every other validation error is a configuration error and fails Prep without requeue.
+func (r *ImageBasedUpgradeReconciler) handleValidateIBUSpecError(err error, ibu *ibuv1.ImageBasedUpgrade) (ctrl.Result, error) {
+	var retryable *retryableValidationError
+	if errors.As(err, &retryable) {
+		msg := fmt.Sprintf("Validating IBU spec, will retry: %s", err.Error())
+		r.Log.Info(msg)
+		utils.SetPrepStatusInProgress(ibu, msg)
+		return requeueWithHealthCheckInterval(), nil
+	}
+	return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate IBU spec: %s", err.Error()), ibu)
+}
+
 func initIBUWorkspaceDir() error {
 	if _, err := os.Stat(common.Host); err != nil {
 		// fail without /host
@@ -583,20 +608,7 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 
 			r.Log.Info("Validating IBU spec")
 			if err := r.validateIBUSpec(ctx, ibu); err != nil {
-				// A BackupContent validation error (a finding or a discovery/API
-				// failure) must requeue rather than terminally fail Prep, since
-				// BackupContent is re-validated at Upgrade pre-pivot and a misconfiguration
-				// can still be corrected before then. Surface the detail in the Prep
-				// condition so the user sees why it is retrying. Every other validation error
-				// is a configuration error and fails Prep without requeue.
-				var retryable *retryableValidationError
-				if errors.As(err, &retryable) {
-					msg := fmt.Sprintf("Validating IBU spec, will retry: %s", err.Error())
-					r.Log.Info(msg)
-					utils.SetPrepStatusInProgress(ibu, msg)
-					return requeueWithError(fmt.Errorf("retryable error validating IBU spec, will retry: %w", err))
-				}
-				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate IBU spec: %s", err.Error()), ibu)
+				return r.handleValidateIBUSpecError(err, ibu)
 			}
 
 			r.Log.Info("Creating IBU workspace")

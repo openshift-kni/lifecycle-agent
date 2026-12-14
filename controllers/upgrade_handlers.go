@@ -460,7 +460,12 @@ func (u *UpgHandler) HandleBackup(ctx context.Context, ibu *ibuv1.ImageBasedUpgr
 	}
 
 	if err := u.BackupRestore.PatchPVsReclaimPolicy(ctx); err != nil {
-		return requeueWithError(fmt.Errorf("failed to patch LVMS PVs with Retain as persistentVolumeReclaimPolicy: %w", err))
+		// A PV reclaim-policy patch failure at Upgrade pre-pivot is terminal: wrap it as
+		// a BRFailedError so handleUpgrade fails the upgrade without requeuing (an endless
+		// requeue here would never recover on its own), matching the terminal treatment
+		// of the backup itself below.
+		return requeueWithError(backuprestore.NewBRFailedError("Backup",
+			fmt.Sprintf("failed to patch LVMS PVs with Retain as persistentVolumeReclaimPolicy: %s", err.Error())))
 	}
 
 	backupTracker, err := u.BackupRestore.StartBackup(ctx, oadpContent, backupContent)
