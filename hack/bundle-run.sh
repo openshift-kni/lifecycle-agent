@@ -16,7 +16,7 @@
 #   OPERATORGROUP_NAME: OperatorGroup name for allnamespaces (default: global-operators)
 #   OPERATOR_SDK: path to operator-sdk (default: <repo>/bin/operator-sdk)
 #   BUNDLE_RUN_TIMEOUT: how long to wait for the CSV to install (default: 15m)
-#   BUNDLE_RUN_ATTEMPTS: how many times to try operator-sdk run bundle (default: 3)
+#   BUNDLE_RUN_RETRY_TIMEOUT_SECONDS: how long to keep retrying, 0 for one attempt (default: 900)
 #   BUNDLE_RUN_RETRY_DELAY_SECONDS: pause between a failed attempt and the next one (default: 120)
 #   CATALOGSOURCE_NAME: CatalogSource name created by operator-sdk (default: lifecycle-agent-catalog)
 #   PATCH_TIMEOUT_SECONDS: how long to wait for CatalogSource/address to appear (default: 120)
@@ -34,7 +34,7 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 : "${LCA_NAMESPACE:=openshift-lifecycle-agent}"
 : "${OPERATORGROUP_NAME:=global-operators}"
 : "${BUNDLE_RUN_TIMEOUT:=15m}"
-: "${BUNDLE_RUN_ATTEMPTS:=3}"
+: "${BUNDLE_RUN_RETRY_TIMEOUT_SECONDS:=900}"
 : "${BUNDLE_RUN_RETRY_DELAY_SECONDS:=120}"
 : "${CATALOGSOURCE_NAME:=lifecycle-agent-catalog}"
 : "${PATCH_TIMEOUT_SECONDS:=120}"
@@ -66,16 +66,21 @@ if [[ -z "${BUNDLE_IMG:-}" ]]; then
     exit 2
 fi
 
-for var in PATCH_TIMEOUT_SECONDS BUNDLE_RUN_ATTEMPTS; do
-    if [[ ! "${!var}" =~ ^[1-9][0-9]*$ ]]; then
-        echo "ERROR: ${var} must be a positive integer, got: ${!var}"
+if [[ ! "${PATCH_TIMEOUT_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: PATCH_TIMEOUT_SECONDS must be a positive integer, got: ${PATCH_TIMEOUT_SECONDS}"
+    exit 2
+fi
+for var in BUNDLE_RUN_RETRY_TIMEOUT_SECONDS BUNDLE_RUN_RETRY_DELAY_SECONDS; do
+    if [[ ! "${!var}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+        echo "ERROR: ${var} must be a non-negative integer without leading zeros, got: ${!var}"
         exit 2
     fi
 done
-if [[ ! "${BUNDLE_RUN_RETRY_DELAY_SECONDS}" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: BUNDLE_RUN_RETRY_DELAY_SECONDS must be a non-negative integer, got: ${BUNDLE_RUN_RETRY_DELAY_SECONDS}"
-    exit 2
-fi
+
+# True while there is still time to retry something that started at $1.
+can_retry() {
+    (( SECONDS - $1 < BUNDLE_RUN_RETRY_TIMEOUT_SECONDS ))
+}
 
 # Remove an earlier install or a failed attempt.
 clean_bundle() {
@@ -105,7 +110,7 @@ if [[ "${BUNDLE_CLEAN_BEFORE_INSTALL}" == "true" ]]; then
 else
     # A retry would clean up an existing install, so go on only once the
     # cluster has answered that there is none.
-    check=1
+    start="${SECONDS}"
     while true; do
         rc=0
         install_exists || rc=$?
@@ -115,13 +120,12 @@ else
         elif [[ "${rc}" == "1" ]]; then
             break
         fi
-        if [[ "${check}" -ge "${BUNDLE_RUN_ATTEMPTS}" ]]; then
+        if ! can_retry "${start}"; then
             echo "ERROR: could not check whether lifecycle-agent is installed in ${BUNDLE_NAMESPACE}"
             exit 1
         fi
-        echo "Could not check for an existing install (try ${check}/${BUNDLE_RUN_ATTEMPTS}). Trying again in ${BUNDLE_RUN_RETRY_DELAY_SECONDS}s"
+        echo "Could not check for an existing install. Trying again in ${BUNDLE_RUN_RETRY_DELAY_SECONDS}s"
         sleep "${BUNDLE_RUN_RETRY_DELAY_SECONDS}"
-        check=$((check + 1))
     done
 fi
 
@@ -182,13 +186,14 @@ run_bundle() {
 # A new cluster may not be ready for the bundle yet, so retry.
 # Clean up between attempts and keep the namespace.
 attempt=1
+start="${SECONDS}"
 while true; do
-    echo "Running the bundle (attempt ${attempt}/${BUNDLE_RUN_ATTEMPTS})"
+    echo "Running the bundle (attempt ${attempt})"
     if run_bundle; then
         break
     fi
-    if (( attempt >= BUNDLE_RUN_ATTEMPTS )); then
-        echo "ERROR: operator-sdk run bundle failed after ${attempt} attempt(s)"
+    if ! can_retry "${start}"; then
+        echo "ERROR: operator-sdk run bundle failed after ${attempt} attempt(s) in $((SECONDS - start))s"
         exit 1
     fi
     echo "Attempt ${attempt} failed. Cleaning up and trying again in ${BUNDLE_RUN_RETRY_DELAY_SECONDS}s"
