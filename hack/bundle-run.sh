@@ -79,7 +79,7 @@ done
 
 # True while there is still time to retry something that started at $1.
 can_retry() {
-    (( SECONDS - $1 < BUNDLE_RUN_RETRY_TIMEOUT_SECONDS ))
+    [[ $((SECONDS - $1)) -lt "${BUNDLE_RUN_RETRY_TIMEOUT_SECONDS}" ]]
 }
 
 # Remove an earlier install or a failed attempt.
