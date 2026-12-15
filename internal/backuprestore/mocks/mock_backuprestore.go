@@ -141,3 +141,17 @@ func (mr *MockBackuperRestorerMockRecorder) ValidateBackupConfigmaps(ctx, conten
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateBackupConfigmaps", reflect.TypeOf((*MockBackuperRestorer)(nil).ValidateBackupConfigmaps), ctx, content)
 }
+
+// ValidateBackupContent mocks base method.
+func (m *MockBackuperRestorer) ValidateBackupContent(ctx context.Context, backupContent []v1.BackupContentRef) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ValidateBackupContent", ctx, backupContent)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ValidateBackupContent indicates an expected call of ValidateBackupContent.
+func (mr *MockBackuperRestorerMockRecorder) ValidateBackupContent(ctx, backupContent any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateBackupContent", reflect.TypeOf((*MockBackuperRestorer)(nil).ValidateBackupContent), ctx, backupContent)
+}

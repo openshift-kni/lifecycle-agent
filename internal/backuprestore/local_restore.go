@@ -394,7 +394,7 @@ func (h *BRHandler) applyStatusSubresource(ctx context.Context, resource *unstru
 	if err == nil {
 		return nil
 	}
-	if !isTransientError(err) {
+	if !IsTransientError(err) {
 		return err
 	}
 	h.Log.Info("Transient error during status restore, retrying with backoff",
@@ -428,7 +428,7 @@ func (h *BRHandler) applyResource(ctx context.Context, resource *unstructured.Un
 		return nil
 	}
 
-	if !isTransientError(err) {
+	if !IsTransientError(err) {
 		return err
 	}
 
@@ -665,7 +665,10 @@ func (h *BRHandler) createOrUpdateResource(ctx context.Context, ri dynamic.Resou
 	return updateErr //nolint:wrapcheck
 }
 
-func isTransientError(err error) bool {
+// IsTransientError reports whether err is a transient API failure (server timeout,
+// throttling, or service unavailable) that is worth retrying rather than treating
+// as a permanent failure.
+func IsTransientError(err error) bool {
 	return k8serrors.IsServerTimeout(err) || k8serrors.IsTooManyRequests(err) || k8serrors.IsServiceUnavailable(err)
 }
 
@@ -679,16 +682,28 @@ var transientRetryBackoff = wait.Backoff{
 }
 
 func retryWithBackoff(ctx context.Context, fn func() error) error {
-	return wait.ExponentialBackoffWithContext(ctx, transientRetryBackoff, func(ctx context.Context) (bool, error) { //nolint:wrapcheck
-		err := fn()
-		if err == nil {
+	var lastErr error
+	err := wait.ExponentialBackoffWithContext(ctx, transientRetryBackoff, func(ctx context.Context) (bool, error) {
+		lastErr = fn()
+		if lastErr == nil {
 			return true, nil
 		}
-		if isTransientError(err) {
+		if IsTransientError(lastErr) {
 			return false, nil
 		}
-		return false, err
+		return false, lastErr
 	})
+	// When the bounded backoff exhausts while the last attempt was still a transient
+	// failure, ExponentialBackoffWithContext reports a generic "timed out waiting for
+	// the condition" error that hides the underlying API error. Return the last
+	// transient error instead (only when the context is still live, so a genuine
+	// cancellation or deadline is not misreported as an API failure) so callers can
+	// still classify it with IsTransientError — e.g. the Upgrade pre-pivot path treats
+	// a persistent transient failure as terminal rather than requeuing forever.
+	if wait.Interrupted(err) && ctx.Err() == nil && IsTransientError(lastErr) {
+		return lastErr
+	}
+	return err //nolint:wrapcheck
 }
 
 func validateChecksums(backupPath string) (map[string]bool, error) {

@@ -38,6 +38,7 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func int32Ptr(v int32) *int32 { return &v }
@@ -168,8 +169,10 @@ func TestBackupContentToSpecs(t *testing.T) {
 }
 
 // TestResolveBackupContentRefs verifies that references are resolved by name from
-// LCA's install namespace and that an unresolved reference is a terminal
-// BRFailedValidationError (which makes a hub/spoke namespace mismatch loud).
+// LCA's install namespace and that an unresolved reference is collected as a terminal
+// finding (which makes a hub/spoke namespace mismatch loud). The shared resolver is
+// used by both Prep validation and Upgrade capture, each of which turns the finding
+// into a stage-appropriate outcome.
 func TestResolveBackupContentRefs(t *testing.T) {
 	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
 
@@ -181,27 +184,83 @@ func TestResolveBackupContentRefs(t *testing.T) {
 	h := &BRHandler{Client: c, Log: logr.Discard()}
 
 	t.Run("present reference resolves", func(t *testing.T) {
-		got, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
 		assert.NoError(t, err)
+		assert.Empty(t, findings)
 		assert.Len(t, got, 1)
 		assert.Equal(t, "present", got[0].Name)
 	})
 
-	t.Run("missing reference is a terminal validation error", func(t *testing.T) {
-		_, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "absent"}})
-		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err), "a missing ref must be a terminal validation error, got: %v", err)
-		assert.Contains(t, err.Error(), "absent")
-		assert.Contains(t, err.Error(), "lca-ns")
+	t.Run("missing reference is a terminal finding", func(t *testing.T) {
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "absent"}})
+		assert.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Len(t, findings, 1)
+		assert.Contains(t, findings[0].Cause, "absent")
+		assert.Contains(t, findings[0].Cause, "lca-ns")
 	})
 
-	t.Run("a wrong install namespace makes the reference fail loudly", func(t *testing.T) {
+	t.Run("a wrong install namespace makes the reference a terminal finding", func(t *testing.T) {
 		// The CR exists, but in a different namespace than LCA's install namespace.
 		other := &backupcontentv1.BackupContent{ObjectMeta: metav1.ObjectMeta{Name: "spoke-only", Namespace: "other-ns"}}
 		hh := &BRHandler{Client: newBackupContentTypedClient(t, other), Log: logr.Discard()}
-		_, err := hh.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "spoke-only"}})
+		got, findings, err := hh.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "spoke-only"}})
+		assert.NoError(t, err)
+		assert.Empty(t, got)
+		assert.Len(t, findings, 1)
+	})
+}
+
+// TestResolveBackupContentRefsRetriesTransient verifies that a transient read of a
+// BackupContent reference is retried with the bounded in-process backoff (matching
+// how capture already retries transient reads) before succeeding, and that a
+// persistent transient read surfaces the underlying transient error (not an opaque
+// timeout) so the caller can classify it.
+func TestResolveBackupContentRefsRetriesTransient(t *testing.T) {
+	t.Setenv(common.OperatorNamespaceEnvVar, "lca-ns")
+	withFastTransientBackoff(t)
+
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "present", Namespace: "lca-ns"},
+	}
+
+	t.Run("a transient read is retried then succeeds", func(t *testing.T) {
+		var gets int
+		c := fake.NewClientBuilder().WithScheme(newBackupContentScheme(t)).WithObjects(bc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					if gets == 1 {
+						return k8serrors.NewServiceUnavailable("apiserver temporarily unavailable")
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+		h := &BRHandler{Client: c, Log: logr.Discard()}
+
+		got, findings, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
+		assert.NoError(t, err)
+		assert.Empty(t, findings)
+		assert.Len(t, got, 1)
+		assert.Equal(t, 2, gets, "a transient read must be retried once then succeed")
+	})
+
+	t.Run("a persistent transient read surfaces the transient error", func(t *testing.T) {
+		var gets int
+		c := fake.NewClientBuilder().WithScheme(newBackupContentScheme(t)).WithObjects(bc).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					gets++
+					return k8serrors.NewServiceUnavailable("apiserver unavailable")
+				},
+			}).Build()
+		h := &BRHandler{Client: c, Log: logr.Discard()}
+
+		_, _, err := h.resolveBackupContentRefs(context.Background(), []ibuv1.BackupContentRef{{Name: "present"}})
 		assert.Error(t, err)
-		assert.True(t, IsBRFailedValidationError(err))
+		assert.Greater(t, gets, 1, "a persistent transient read must be retried before failing")
+		assert.True(t, IsTransientError(err),
+			"the underlying transient error must be preserved so the caller can classify it")
 	})
 }
 
@@ -451,6 +510,57 @@ func TestFetchResourcesFromBackupContentAmbiguousExclusionFailsBackup(t *testing
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "widgets")
 	assert.Contains(t, err.Error(), "ambiguous")
+}
+
+// TestFetchResourcesFromBackupContentUnresolvableExclusionFailsBackup verifies that
+// an exclusion kind that cannot be resolved (a typo) fails the backup instead of
+// being silently skipped, so an object the administrator intended to exclude is not
+// backed up and restored.
+func TestFetchResourcesFromBackupContentUnresolvableExclusionFailsBackup(t *testing.T) {
+	ns := newUnstructuredWithLabels("Namespace", "app-ns", "", nil)
+	cm := newUnstructuredWithLabels("ConfigMap", "cm", "app-ns", nil)
+	dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(), ns, cm)
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: backupContentDiscovery(), Log: logr.Discard()}
+
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "unresolvable-exclusion"},
+		Spec: backupcontentv1.BackupContentSpec{
+			Namespaces:          []string{"app-ns"},
+			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
+			ExcludedNamespacedResources: []backupcontentv1.ResourceSelector{
+				{Kind: "configmapz"}, // misspelled -> unresolvable
+			},
+		},
+	}
+	_, err := h.fetchResourcesFromBackupContent(context.Background(), bc)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "configmapz")
+	assert.Contains(t, err.Error(), "exclusion")
+}
+
+// TestFetchResourcesFromBackupContentWrongScopeExclusionFailsBackup verifies that
+// an exclusion listed under the wrong scope (a cluster-scoped kind in
+// excludedNamespacedResources) fails the backup instead of being silently
+// ineffective.
+func TestFetchResourcesFromBackupContentWrongScopeExclusionFailsBackup(t *testing.T) {
+	ns := newUnstructuredWithLabels("Namespace", "app-ns", "", nil)
+	dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(), ns)
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: backupContentDiscovery(), Log: logr.Discard()}
+
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "wrong-scope-exclusion"},
+		Spec: backupcontentv1.BackupContentSpec{
+			Namespaces:          []string{"app-ns"},
+			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
+			ExcludedNamespacedResources: []backupcontentv1.ResourceSelector{
+				{Kind: "persistentvolumes"}, // cluster-scoped kind in the namespaced excluded list
+			},
+		},
+	}
+	_, err := h.fetchResourcesFromBackupContent(context.Background(), bc)
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "persistentvolumes")
+	assert.Contains(t, err.Error(), "cluster-scoped per discovery")
 }
 
 // TestFetchResourcesFromBackupContentNamespacedWithoutNamespaces verifies that an
