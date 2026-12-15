@@ -9,31 +9,40 @@ VERSION ?= 5.1.0
 BASHATE_VERSION ?= 2.1.1
 
 # CONTROLLER_GEN_VERSION defines the controller-gen version to download from go modules.
-CONTROLLER_GEN_VERSION ?= v0.19.0
+CONTROLLER_GEN_VERSION ?= v0.23.0
 
-# GOLANGCI_LINT_VERSION defines the golangci-lint version to download from GitHub releases.
-GOLANGCI_LINT_VERSION ?= v2.12.2
+# GOLANGCI_LINT_VERSION defines the golangci-lint version to download from go modules.
+GOLANGCI_LINT_VERSION ?= v2.15.0
 
 # KUSTOMIZE_VERSION defines the kustomize version to download from go modules.
-KUSTOMIZE_VERSION ?= v5@v5.1.1
+# The value is split as <major>@<version>. Do not move to v5.8.3: it requires
+# Go 1.27, while the CI builder image (.ci-operator.yaml) is still Go 1.26.
+KUSTOMIZE_VERSION ?= v5@v5.8.2
 
 # MOCK_GEN_VERSION defines the mockgen version to download from go modules.
-MOCK_GEN_VERSION ?= v0.3.0
+MOCK_GEN_VERSION ?= v0.6.0
 
 # OPERATOR_SDK_VERSION defines the operator-sdk version to download from GitHub releases.
-OPERATOR_SDK_VERSION ?= 1.42.2
+OPERATOR_SDK_VERSION ?= 1.42.3
 
 # OPM_VERSION defines the opm version to download from GitHub releases.
-OPM_VERSION ?= v1.52.0
+OPM_VERSION ?= v1.74.0
 
 # SHELLCHECK_VERSION defines the shellcheck version to download from GitHub releases.
 SHELLCHECK_VERSION ?= v0.11.0
 
 # YAMLLINT_VERSION defines the yamllint version to download from GitHub releases.
+# Do not move to 1.38.0: it requires Python 3.10, while the CI builder image
+# (.ci-operator.yaml) ships Python 3.9, so pip cannot install it.
 YAMLLINT_VERSION ?= 1.37.1
 
 # YQ_VERSION defines the yq version to download from GitHub releases.
-YQ_VERSION ?= v4.45.4
+YQ_VERSION ?= v4.54.3
+
+# GO_TEST_COVERAGE_VERSION defines the go-test-coverage version used by the
+# check-coverage target. Pinned at v2.19.0: v2.20.0 and newer require Go 1.27,
+# while the CI builder image (.ci-operator.yaml) is still Go 1.26.
+GO_TEST_COVERAGE_VERSION ?= v2.19.0
 
 # GO_BUILD_TAGS are the build tags required to compile packages that use the
 # containers/image + containers/storage libraries (e.g. lca-cli/localimages):
@@ -230,7 +239,7 @@ endif
 
 .PHONY: install-go-test-coverage
 install-go-test-coverage:
-	go install github.com/vladopajic/go-test-coverage/v2@latest
+	go install github.com/vladopajic/go-test-coverage/v2@$(GO_TEST_COVERAGE_VERSION)
 
 .PHONY: check-coverage
 check-coverage: install-go-test-coverage

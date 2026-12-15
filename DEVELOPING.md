@@ -47,8 +47,8 @@ resp, err := http.Get(healthzEndpoint) //nolint:gosec
   
 ### Reference
 
-- List of linters [here](https://golangci-lint.run/usage/linters/). See `AutoFix` column for which ones can work with `--fix`.
-- More techniques for suppressing false positives [here](https://golangci-lint.run/usage/false-positives/)
+- [List of linters](https://golangci-lint.run/usage/linters/). See `AutoFix` column for which ones can work with `--fix`.
+- [More techniques for suppressing false positives](https://golangci-lint.run/usage/false-positives/)
 
 ## Must-Gather
 

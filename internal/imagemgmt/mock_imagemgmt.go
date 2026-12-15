@@ -5,6 +5,7 @@
 //
 //	mockgen -source=imagemgmt.go -package=imagemgmt -destination=mock_imagemgmt.go
 //
+
 // Package imagemgmt is a generated GoMock package.
 package imagemgmt
 
@@ -18,6 +19,7 @@ import (
 type MockImageMgmtIntf struct {
 	ctrl     *gomock.Controller
 	recorder *MockImageMgmtIntfMockRecorder
+	isgomock struct{}
 }
 
 // MockImageMgmtIntfMockRecorder is the mock recorder for MockImageMgmtIntf.

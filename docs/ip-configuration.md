@@ -12,11 +12,11 @@ This document describes the **IP configuration flow** implemented by Lifecycle A
 
 - [General overview](#general-overview)
 - [Primary use cases](#primary-use-cases)
-  - [Disaster recovery / DRP](#disaster-recovery--drp)
+  - [Disaster recovery / DR](#disaster-recovery--dr)
   - [Rehoming / site migration](#rehoming--site-migration)
 - [Solution overview](#solution-overview)
   - [What’s in scope](#whats-in-scope)
-  - [Design constraints and requirements (current implementation)](#design-constraints-and-requirements-current-implementation)
+  - [Design constraints and requirements](#design-constraints-and-requirements)
   - [Stages and high-level state machine](#stages-and-high-level-state-machine)
 - [Implementation details](#implementation-details)
   - [Key components](#key-components)

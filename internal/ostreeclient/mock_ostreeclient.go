@@ -5,6 +5,7 @@
 //
 //	mockgen -source=ostreeclient.go -package=ostreeclient -destination=mock_ostreeclient.go
 //
+
 // Package ostreeclient is a generated GoMock package.
 package ostreeclient
 
@@ -19,6 +20,7 @@ import (
 type MockIClient struct {
 	ctrl     *gomock.Controller
 	recorder *MockIClientMockRecorder
+	isgomock struct{}
 }
 
 // MockIClientMockRecorder is the mock recorder for MockIClient.
