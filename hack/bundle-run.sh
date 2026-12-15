@@ -101,7 +101,9 @@ install_exists() {
     if [[ -n "${catsrc}" ]]; then
         return 0
     fi
-    subs="$(oc get subscription -n "${BUNDLE_NAMESPACE}" --ignore-not-found -o name)" || return 2
+    # Cleanup matches on the package as well as the name, so look at both.
+    subs="$(oc get subscription -n "${BUNDLE_NAMESPACE}" \
+        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.name}{"\n"}{end}')" || return 2
     grep -q lifecycle-agent <<<"${subs}"
 }
 
@@ -131,11 +133,13 @@ fi
 
 echo "Installing lifecycle-agent bundle (INSTALL_MODE=${INSTALL_MODE}, olm=${OLM_INSTALL_MODE}, namespace=${BUNDLE_NAMESPACE})"
 
-oc create ns "${BUNDLE_NAMESPACE}" 2>/dev/null || true
-
 # One attempt. Called from a condition, where "set -e" is off, so failures return explicitly.
 run_bundle() {
     local addr host port newaddr patch sdk_pid
+
+    if ! oc get ns "${BUNDLE_NAMESPACE}" >/dev/null 2>&1; then
+        oc create ns "${BUNDLE_NAMESPACE}" || echo "WARNING: could not create namespace ${BUNDLE_NAMESPACE}"
+    fi
 
     "${OPERATOR_SDK}" --security-context-config restricted -n "${BUNDLE_NAMESPACE}" \
         run bundle --timeout="${BUNDLE_RUN_TIMEOUT}" "${BUNDLE_IMG}" --install-mode="${OLM_INSTALL_MODE}" &
