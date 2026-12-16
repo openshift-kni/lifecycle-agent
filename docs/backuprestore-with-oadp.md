@@ -241,6 +241,13 @@ labelSelector:
 > Please note that to use the `apply-label` annotation for backing up specific resources, the resources listed in the annotation should also be properly included in the spec.
 > Additionally, if the `apply-label` annotation is used in the backup CR, only the resources listed in the annotation will be backed up, regardless of whether other resource types are specified in the spec or not.
 
+LCA validates the `apply-label` annotation against this contract. For every reference it confirms the requested group/version/resource exists and that its discovered scope matches the annotation syntax (a namespace-scoped reference carries a namespace, a cluster-scoped one does not).
+It also requires a namespaced reference's namespace to be listed in `spec.includedNamespaces` and its kind in `spec.includedNamespaceScopedResources`, and a cluster-scoped reference's kind to be listed in `spec.includedClusterScopedResources`.
+The spec resource entries are matched by meaning (bare, singular, Kind-like, short-name, and group-qualified forms are all accepted).
+Once those structural checks pass, LCA also verifies live that every included namespace and every referenced object exists.
+Included kinds that are not referenced by the annotation are reported as warnings (they are unused under `apply-label`), not errors.
+As with `backupContent`, a validation finding or an API/discovery error requeues during `Prep` and fails the `Upgrade` terminally at pre-pivot.
+
 ## Install OADP and configure OADP on target cluster via ZTP GitOps
 
  Install OADP via [GitOps ZTP pipeline](https://docs.openshift.com/container-platform/4.14/scalability_and_performance/ztp_far_edge/ztp-configuring-managed-clusters-policies.html).

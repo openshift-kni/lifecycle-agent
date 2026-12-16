@@ -1,0 +1,368 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package backuprestore
+
+import (
+	"context"
+	"testing"
+
+	"github.com/go-logr/logr"
+	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
+	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+)
+
+// applyLabelDiscovery advertises the kinds the apply-label validation tests reference,
+// each with its correct namespaced scope: core v1 namespaces (cluster), configmaps and
+// secrets (namespaced); apps/v1 deployments (namespaced); and rbac clusterroles (cluster).
+func applyLabelDiscovery() *fakeDiscovery {
+	return &fakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"v1": {GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "namespaces", SingularName: "namespace", Namespaced: false, Kind: "Namespace"},
+			{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap"},
+			{Name: "secrets", SingularName: "secret", Namespaced: true, Kind: "Secret"},
+		}},
+		"apps/v1": {GroupVersion: "apps/v1", APIResources: []metav1.APIResource{
+			{Name: "deployments", SingularName: "deployment", Namespaced: true, Kind: "Deployment", ShortNames: []string{"deploy"}},
+		}},
+		"rbac.authorization.k8s.io/v1": {GroupVersion: "rbac.authorization.k8s.io/v1", APIResources: []metav1.APIResource{
+			{Name: "clusterroles", SingularName: "clusterrole", Namespaced: false, Kind: "ClusterRole"},
+		}},
+	}}
+}
+
+// applyLabelDynScheme registers the GVKs the apply-label live checks GET so the fake
+// dynamic client can serve them.
+func applyLabelDynScheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	reg := func(gvk schema.GroupVersionKind) {
+		s.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+		s.AddKnownTypeWithName(schema.GroupVersionKind{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind + "List"}, &unstructured.UnstructuredList{})
+	}
+	reg(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"})
+	reg(schema.GroupVersionKind{Version: "v1", Kind: "ConfigMap"})
+	reg(schema.GroupVersionKind{Version: "v1", Kind: "Secret"})
+	reg(schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: "Deployment"})
+	reg(schema.GroupVersionKind{Group: "rbac.authorization.k8s.io", Version: "v1", Kind: "ClusterRole"})
+	return s
+}
+
+// newApplyLabelHandler builds a BRHandler wired to a fake dynamic client holding the given
+// live objects and the apply-label discovery.
+func newApplyLabelHandler(liveObjs ...runtime.Object) *BRHandler {
+	dc := dynamicfake.NewSimpleDynamicClient(applyLabelDynScheme(), liveObjs...)
+	return &BRHandler{DynamicClient: dc, DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+}
+
+// applyLabelObj builds an unstructured cluster/namespaced object for the dynamic fake.
+func applyLabelObj(apiVersion, kind, namespace, name string) *unstructured.Unstructured {
+	meta := map[string]interface{}{"name": name, "resourceVersion": "1"}
+	if namespace != "" {
+		meta["namespace"] = namespace
+	}
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": apiVersion, "kind": kind, "metadata": meta,
+	}}
+}
+
+func applyLabelNamespace(name string) *unstructured.Unstructured {
+	return applyLabelObj("v1", "Namespace", "", name)
+}
+
+// findingFields returns the Field of every finding, for assertions.
+func findingFields(findings []Finding) []string {
+	fields := make([]string, 0, len(findings))
+	for _, f := range findings {
+		fields = append(fields, f.Field)
+	}
+	return fields
+}
+
+// TestValidateApplyLabelBackupsValid verifies a fully valid apply-label backup (namespaced
+// and cluster references properly included, all live objects present) produces no findings,
+// no error, and — because every included kind is referenced — no warnings.
+func TestValidateApplyLabelBackupsValid(t *testing.T) {
+	h := newApplyLabelHandler(
+		applyLabelNamespace("app-ns"),
+		applyLabelObj("apps/v1", "Deployment", "app-ns", "dep1"),
+		applyLabelObj("rbac.authorization.k8s.io/v1", "ClusterRole", "", "cr1"),
+	)
+	specs := []BackupSpec{{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v1/deployments/app-ns/dep1,rbac.authorization.k8s.io/v1/clusterroles/cr1",
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"deployments"},
+		IncludedClusterScopedResources:   []string{"clusterroles"},
+	}}
+
+	findings, warnings, err := h.validateApplyLabelBackups(context.Background(), specs)
+	assert.NoError(t, err)
+	assert.Empty(t, findings, "a fully valid apply-label backup must produce no findings")
+	assert.Empty(t, warnings, "every included kind is referenced, so there must be no unused-kind warnings")
+}
+
+// TestValidateApplyLabelBackupsNoApplyLabelSpecs verifies that specs without the annotation
+// are ignored (no discovery call, no findings), so purely type-based oadpContent is
+// unaffected by the apply-label validator.
+func TestValidateApplyLabelBackupsNoApplyLabelSpecs(t *testing.T) {
+	// No DiscoveryClient is set: if the validator attempted discovery it would fail, so a
+	// nil return proves it short-circuited for a non-apply-label spec.
+	h := &BRHandler{Log: logr.Discard()}
+	findings, warnings, err := h.validateApplyLabelBackups(context.Background(), []BackupSpec{{
+		Name:                             "b1",
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"configmaps"},
+	}})
+	assert.NoError(t, err)
+	assert.Empty(t, findings)
+	assert.Empty(t, warnings)
+}
+
+// TestValidateApplyLabelBackupsStructuralFindings covers the Part 1 structural checks:
+// inclusion requirements, wrong-list placement, scope mismatch against discovery, unknown
+// resources, and a malformed annotation. Each case is structural, so the live drill never
+// runs; the validator uses a nil dynamic client to prove Part 2 is skipped.
+func TestValidateApplyLabelBackupsStructuralFindings(t *testing.T) {
+	testcases := []struct {
+		name        string
+		spec        BackupSpec
+		wantField   string
+		wantMessage string
+	}{
+		{
+			name: "namespaced reference namespace not included",
+			spec: BackupSpec{
+				Name:                             "b1",
+				ApplyLabel:                       "apps/v1/deployments/app-ns/dep1",
+				IncludedNamespaces:               []string{"other-ns"},
+				IncludedNamespaceScopedResources: []string{"deployments"},
+			},
+			wantField:   "includedNamespaces",
+			wantMessage: "not listed in spec.includedNamespaces",
+		},
+		{
+			name: "namespaced reference kind not included",
+			spec: BackupSpec{
+				Name:               "b1",
+				ApplyLabel:         "apps/v1/deployments/app-ns/dep1",
+				IncludedNamespaces: []string{"app-ns"},
+			},
+			wantField:   "includedNamespaceScopedResources",
+			wantMessage: "not listed in spec.includedNamespaceScopedResources",
+		},
+		{
+			name: "cluster reference kind not included",
+			spec: BackupSpec{
+				Name:       "b1",
+				ApplyLabel: "rbac.authorization.k8s.io/v1/clusterroles/cr1",
+			},
+			wantField:   "includedClusterScopedResources",
+			wantMessage: "not listed in spec.includedClusterScopedResources",
+		},
+		{
+			name: "namespaced reference kind placed in cluster list (wrong scope placement)",
+			spec: BackupSpec{
+				Name:                           "b1",
+				ApplyLabel:                     "apps/v1/deployments/app-ns/dep1",
+				IncludedNamespaces:             []string{"app-ns"},
+				IncludedClusterScopedResources: []string{"deployments"},
+			},
+			wantField:   "includedNamespaceScopedResources",
+			wantMessage: "not listed in spec.includedNamespaceScopedResources",
+		},
+		{
+			name: "cluster resource written as namespaced (scope mismatch)",
+			spec: BackupSpec{
+				Name:                             "b1",
+				ApplyLabel:                       "rbac.authorization.k8s.io/v1/clusterroles/some-ns/cr1",
+				IncludedNamespaces:               []string{"some-ns"},
+				IncludedNamespaceScopedResources: []string{"clusterroles"},
+			},
+			wantField:   applyLabelAnn,
+			wantMessage: "is cluster-scoped per discovery",
+		},
+		{
+			name: "namespaced resource written as cluster-scoped (scope mismatch)",
+			spec: BackupSpec{
+				Name:                           "b1",
+				ApplyLabel:                     "apps/v1/deployments/dep1",
+				IncludedClusterScopedResources: []string{"deployments"},
+			},
+			wantField:   applyLabelAnn,
+			wantMessage: "is namespace-scoped per discovery",
+		},
+		{
+			name: "unknown resource not found in discovery",
+			spec: BackupSpec{
+				Name:                             "b1",
+				ApplyLabel:                       "apps/v1/widgets/app-ns/w1",
+				IncludedNamespaces:               []string{"app-ns"},
+				IncludedNamespaceScopedResources: []string{"widgets"},
+			},
+			wantField:   applyLabelAnn,
+			wantMessage: "not found",
+		},
+		{
+			name: "malformed annotation",
+			spec: BackupSpec{
+				Name:       "b1",
+				ApplyLabel: "not-a-valid-reference",
+			},
+			wantField:   applyLabelAnn,
+			wantMessage: "invalid apply-label value",
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Nil dynamic client: a structural finding must gate Part 2, so the live drill
+			// (which would dereference the dynamic client) must never run.
+			h := &BRHandler{DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+			findings, _, err := h.validateApplyLabelBackups(context.Background(), []BackupSpec{tc.spec})
+			assert.NoError(t, err)
+			assert.NotEmpty(t, findings, "a structural violation must produce a finding")
+			assert.Contains(t, findingFields(findings), tc.wantField)
+			assert.Contains(t, findingsMessage(findings), tc.wantMessage)
+			assert.NotContains(t, findingsMessage(findings), "does not exist",
+				"the live drill must not run while a structural finding is present")
+		})
+	}
+}
+
+// TestValidateApplyLabelBackupsUnusedKindWarning verifies that an included resource kind not
+// referenced by the annotation yields an informational warning (never a finding or error)
+// and does not prevent the backup from validating cleanly.
+func TestValidateApplyLabelBackupsUnusedKindWarning(t *testing.T) {
+	h := newApplyLabelHandler(
+		applyLabelNamespace("app-ns"),
+		applyLabelObj("apps/v1", "Deployment", "app-ns", "dep1"),
+	)
+	specs := []BackupSpec{{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v1/deployments/app-ns/dep1",
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"deployments", "configmaps"}, // configmaps unused
+	}}
+
+	findings, warnings, err := h.validateApplyLabelBackups(context.Background(), specs)
+	assert.NoError(t, err)
+	assert.Empty(t, findings, "an unused included kind must not be a finding")
+	assert.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "configmaps")
+	assert.Contains(t, warnings[0], "unused under apply-label")
+}
+
+// TestValidateApplyLabelBackupsLiveNamespaceMissing verifies the live drill reports a
+// finding when a declared namespace does not exist (the capture path backs up the Namespace
+// object). The referenced object itself exists, isolating the missing-namespace finding.
+func TestValidateApplyLabelBackupsLiveNamespaceMissing(t *testing.T) {
+	h := newApplyLabelHandler(
+		applyLabelObj("apps/v1", "Deployment", "app-ns", "dep1"), // object exists, namespace object does not
+	)
+	specs := []BackupSpec{{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v1/deployments/app-ns/dep1",
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"deployments"},
+	}}
+
+	findings, _, err := h.validateApplyLabelBackups(context.Background(), specs)
+	assert.NoError(t, err)
+	assert.Len(t, findings, 1)
+	assert.Equal(t, "includedNamespaces", findings[0].Field)
+	assert.Contains(t, findings[0].Cause, "app-ns")
+	assert.Contains(t, findings[0].Cause, "does not exist")
+}
+
+// TestValidateApplyLabelBackupsLiveObjectMissing verifies the live drill reports a finding
+// when an exact apply-label object does not exist, even though its namespace does.
+func TestValidateApplyLabelBackupsLiveObjectMissing(t *testing.T) {
+	h := newApplyLabelHandler(
+		applyLabelNamespace("app-ns"), // namespace exists, deployment does not
+	)
+	specs := []BackupSpec{{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v1/deployments/app-ns/dep1",
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"deployments"},
+	}}
+
+	findings, _, err := h.validateApplyLabelBackups(context.Background(), specs)
+	assert.NoError(t, err)
+	assert.Len(t, findings, 1)
+	assert.Equal(t, applyLabelAnn, findings[0].Field)
+	assert.Contains(t, findings[0].Cause, "dep1")
+	assert.Contains(t, findings[0].Cause, "does not exist")
+}
+
+// TestValidateApplyLabelBackupsPrepRequeue verifies an apply-label validation finding at Prep
+// (via ValidateBackupConfigmaps) is returned as a plain, requeueable error — not a terminal
+// BRStatusError — matching the type-based oadpContent path.
+func TestValidateApplyLabelBackupsPrepRequeue(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+  annotations:
+    lca.openshift.io/apply-label: rbac.authorization.k8s.io/v1/clusterroles/cr1
+spec: {}
+`
+	cm := oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML)
+	c, err := getFakeClientFromObjects(cm)
+	assert.NoError(t, err)
+	dc := dynamicfake.NewSimpleDynamicClient(applyLabelDynScheme())
+	h := &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+
+	err = h.ValidateBackupConfigmaps(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "includedClusterScopedResources")
+	assert.False(t, IsBRFailedValidationError(err), "a Prep apply-label finding must be a plain, requeueable error")
+	assert.False(t, IsBRFailedError(err), "a Prep apply-label finding must be a plain, requeueable error")
+}
+
+// TestValidateApplyLabelBackupsUpgradeTerminal verifies the same invalid apply-label backup
+// re-validated at Upgrade pre-pivot (via StartBackup) is terminal: a BRFailedValidationError,
+// so the upgrade aborts without requeuing.
+func TestValidateApplyLabelBackupsUpgradeTerminal(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+  annotations:
+    lca.openshift.io/apply-label: rbac.authorization.k8s.io/v1/clusterroles/cr1
+spec: {}
+`
+	cm := oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML)
+	c, err := getFakeClientFromObjects(cm)
+	assert.NoError(t, err)
+	dc := dynamicfake.NewSimpleDynamicClient(applyLabelDynScheme())
+	h := &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+
+	_, err = h.StartBackup(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	}, nil)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedValidationError(err),
+		"an apply-label finding at Upgrade pre-pivot must be terminal, got: %v", err)
+	assert.Contains(t, err.Error(), "includedClusterScopedResources")
+}

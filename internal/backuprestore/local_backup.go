@@ -95,10 +95,24 @@ func (h *BRHandler) ValidateBackupConfigmaps(ctx context.Context, content []ibuv
 		return nil
 	}
 
-	for _, spec := range backupSpecs {
-		if _, err := getObjsFromApplyLabel(spec.ApplyLabel); err != nil {
-			return fmt.Errorf("invalid apply-label in backup %q: %w", spec.Name, err)
+	// Validate the apply-label backups with the OADP-specific apply-label validator
+	// (apply-label backups are excluded from the shared selection-model validator below:
+	// apply-label overrides type-based capture). Warnings are informational and only
+	// logged; a finding or error is returned as a plain error so Prep requeues, exactly
+	// like the type-based path.
+	alFindings, alWarnings, err := h.validateApplyLabelBackups(ctx, backupSpecs)
+	for _, w := range alWarnings {
+		h.Log.Info("oadpContent apply-label validation warning", "warning", w)
+	}
+	if err != nil {
+		if len(alFindings) > 0 {
+			h.Log.Info("oadpContent apply-label validation findings", "findings", findingStrings(alFindings))
 		}
+		return fmt.Errorf("failed to validate oadpContent apply-label backups: %w", err)
+	}
+	if len(alFindings) > 0 {
+		h.Log.Info("oadpContent apply-label validation failed", "findings", findingStrings(alFindings))
+		return fmt.Errorf("oadpContent apply-label validation failed: %s", findingsMessage(alFindings))
 	}
 
 	// Run the shared two-layer validator over the type-based selections (apply-label
@@ -186,6 +200,28 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 	if len(backupSpecs) == 0 {
 		h.Log.Info("No backup specs found, skipping")
 		return bt, nil
+	}
+
+	// Re-validate the apply-label backups with the OADP-specific apply-label validator
+	// before capture. At Upgrade pre-pivot every finding/error is terminal (no requeue):
+	// the referenced objects can change between Prep and pre-pivot, so a reference that is
+	// no longer valid aborts the upgrade rather than stranding the node in the pre-pivot
+	// window. Warnings are only logged. The capture below (fetchResources) stays
+	// fail-closed as defence in depth.
+	alFindings, alWarnings, err := h.validateApplyLabelBackups(ctx, backupSpecs)
+	for _, w := range alWarnings {
+		h.Log.Info("oadpContent apply-label validation warning at pre-pivot", "warning", w)
+	}
+	if err != nil {
+		if len(alFindings) > 0 {
+			h.Log.Info("oadpContent apply-label validation findings at pre-pivot", "findings", findingStrings(alFindings))
+		}
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to validate oadpContent apply-label backups at pre-pivot: %s", err.Error()))
+	}
+	if len(alFindings) > 0 {
+		h.Log.Info("oadpContent apply-label validation failed at pre-pivot", "findings", findingStrings(alFindings))
+		return bt, NewBRFailedValidationError("Backup", findingsMessage(alFindings))
 	}
 
 	// Re-validate the parsed oadpContent with the same two-layer validator used at Prep
