@@ -523,6 +523,20 @@ func TestIPCConfigTwoPhaseHandler_PrePivot(t *testing.T) {
 			}).
 			AnyTimes()
 
+		// freeBootSpace: the boot directory of a stateroot that is not deployed is
+		// removed before lca-cli deploys the new stateroot.
+		bootOstreePath := common.PathOutsideChroot("/boot/ostree")
+		orphanDir := filepath.Join(bootOstreePath, "rhcos-a5a22492")
+		remountBoot := mockOps.EXPECT().RemountBoot().Return(nil).Times(1)
+		mockRPM.EXPECT().QueryStatus().Return(&rpmostreeclient.Status{
+			Deployments: []rpmostreeclient.Deployment{{OSName: "rhcos_5.1.0_ec.3", Booted: true}},
+		}, nil).Times(1)
+		mockOps.EXPECT().ReadDir(bootOstreePath).Return([]os.DirEntry{
+			idleCleanupTestDirEntry{name: "rhcos-a5a22492", isDir: true},
+			idleCleanupTestDirEntry{name: "rhcos_5.1.0_ec.3-a5a22492", isDir: true},
+		}, nil).Times(1)
+		removeOrphan := mockOps.EXPECT().RemoveAllFiles(orphanDir).Return(nil).Times(1).After(remountBoot)
+
 		mockOps.EXPECT().
 			RunSystemdAction(
 				gomock.Any(), gomock.Any(),
@@ -538,7 +552,7 @@ func TestIPCConfigTwoPhaseHandler_PrePivot(t *testing.T) {
 				assert.Contains(t, args, "ip-config")
 				assert.Contains(t, args, "pre-pivot")
 				return "ok", nil
-			}).Times(1)
+			}).Times(1).After(removeOrphan)
 
 		h := &IPCConfigTwoPhaseHandler{
 			Client:          k8sClient,
@@ -567,6 +581,44 @@ func TestIPCConfigTwoPhaseHandler_PrePivot(t *testing.T) {
 		}
 	})
 
+	t.Run("boot cleanup failure => marks failed and does not schedule pre-pivot", func(t *testing.T) {
+		gc := gomock.NewController(t)
+		defer gc.Finish()
+
+		mockRPM := rpmostreeclient.NewMockIClient(gc)
+		mockOstree := ostreeclient.NewMockIClient(gc)
+		mockOps := ops.NewMockOps(gc)
+		mockReboot := reboot.NewMockRebootIntf(gc)
+
+		ipc := mkConfigIPC(t, true)
+		k8sClient := newFakeClientWithStatus(t, scheme, ipc)
+
+		oldHC := CheckHealth
+		defer func() { CheckHealth = oldHC }()
+		CheckHealth = func(ctx context.Context, c client.Reader, l logr.Logger) error { return nil }
+
+		mockOps.EXPECT().CopyFile(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+		mockOps.EXPECT().WriteFile(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		mockOps.EXPECT().RemountBoot().Return(errors.New("remount failed")).Times(1)
+		// No RunSystemdAction expectation: gomock fails the test if pre-pivot is scheduled.
+
+		h := &IPCConfigTwoPhaseHandler{
+			Client:          k8sClient,
+			NoncachedClient: k8sClient,
+			RPMOstreeClient: mockRPM,
+			OstreeClient:    mockOstree,
+			ChrootOps:       mockOps,
+			RebootClient:    mockReboot,
+		}
+
+		_, err := h.PrePivot(context.Background(), ipc, logger)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to free space on /boot")
+
+		updated := mustGetIPCConfig(t, k8sClient, common.IPConfigName)
+		assertConfigFailed(t, updated)
+	})
+
 	t.Run("systemd-run failure => marks failed and does not requeue", func(t *testing.T) {
 		gc := gomock.NewController(t)
 		defer gc.Finish()
@@ -585,6 +637,12 @@ func TestIPCConfigTwoPhaseHandler_PrePivot(t *testing.T) {
 
 		mockOps.EXPECT().CopyFile(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
 		mockOps.EXPECT().WriteFile(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+		// freeBootSpace with nothing to remove
+		mockOps.EXPECT().RemountBoot().Return(nil).Times(1)
+		mockRPM.EXPECT().QueryStatus().Return(&rpmostreeclient.Status{
+			Deployments: []rpmostreeclient.Deployment{{OSName: "rhcos", Booted: true}},
+		}, nil).Times(1)
+		mockOps.EXPECT().ReadDir(gomock.Any()).Return([]os.DirEntry{}, nil).Times(1)
 		mockOps.EXPECT().
 			RunSystemdAction(
 				gomock.Any(), gomock.Any(),
