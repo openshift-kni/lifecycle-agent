@@ -40,39 +40,54 @@ import (
 	k8syaml "sigs.k8s.io/yaml"
 )
 
+// ValidateBackupConfigmaps validates the deprecated spec.oadpContent during Prep
+// (read-only). It parses the Velero Backup/Restore CRs out of the referenced ConfigMaps,
+// runs the oadp-specific structural checks (parsing, backup/restore pairing, apply-wave/
+// label and spec rules), and then runs the shared two-layer validator
+// (ValidateBackupSelection) over the type-based selections, mirroring ValidateBackupContent.
+//
+// At Prep validation is non-terminal: every error — a parsing or structural error, a
+// discovery/API failure, or a validation finding — is returned as a plain error so the
+// controller wraps it as retryable and Prep requeues rather than failing. oadpContent is
+// re-validated terminally at Upgrade pre-pivot (startBackupFromConfigmaps), so a
+// misconfiguration can still be corrected before the upgrade window.
+//
+// The oadp-specific structural checks run first and return early on failure, so a
+// structural problem (oadp-specific, or SelectionModel Part 1) prevents the live backup
+// drill: Part 1 (structural) gates Part 2 (live drill) inside ValidateBackupSelection.
 func (h *BRHandler) ValidateBackupConfigmaps(ctx context.Context, content []ibuv1.ConfigMapRef) error {
 	configmaps, err := common.GetConfigMaps(ctx, h.Client, content)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			errMsg := fmt.Sprintf("Backup configmap not found, error: %s. Please create the configmap.", err.Error())
 			h.Log.Error(nil, errMsg)
-			return NewBRFailedValidationError("Backup", errMsg)
+			return errors.New(errMsg)
 		}
 		return fmt.Errorf("failed to get backup configmaps: %w", err)
 	}
 
 	backupSpecs, err := ExtractBackupSpecsFromConfigmaps(configmaps)
 	if err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("failed to extract backup specs: %w", err)
 	}
 
 	// Parse the Restore docs to surface malformed configuration early and to
 	// validate the Restore apply-wave annotation during Prep.
 	restoreSpecs, err := ExtractRestoreSpecsFromConfigmaps(configmaps)
 	if err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("failed to extract restore specs: %w", err)
 	}
 
 	if err := ValidateBackupRestorePairing(configmaps); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid backup/restore pairing: %w", err)
 	}
 
 	if err := ValidateBackupSpecs(backupSpecs); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid backup spec: %w", err)
 	}
 
 	if err := ValidateRestoreSpecs(restoreSpecs); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid restore spec: %w", err)
 	}
 
 	if len(backupSpecs) == 0 {
@@ -82,7 +97,28 @@ func (h *BRHandler) ValidateBackupConfigmaps(ctx context.Context, content []ibuv
 
 	for _, spec := range backupSpecs {
 		if _, err := getObjsFromApplyLabel(spec.ApplyLabel); err != nil {
-			return NewBRFailedValidationError("Backup", err.Error())
+			return fmt.Errorf("invalid apply-label in backup %q: %w", spec.Name, err)
+		}
+	}
+
+	// Run the shared two-layer validator over the type-based selections (apply-label
+	// backups are excluded: they are scoped to the annotated objects validated above, not
+	// the type lists). The validator error and the findings are each checked right after
+	// the call and returned as plain errors (requeue at Prep), exactly like
+	// ValidateBackupContent; the full finding set is logged before the summarised message
+	// is returned.
+	models := backupSpecsToSelectionModels(backupSpecs)
+	if len(models) > 0 {
+		findings, err := h.ValidateBackupSelection(ctx, models)
+		if err != nil {
+			if len(findings) > 0 {
+				h.Log.Info("oadpContent validation findings", "findings", findingStrings(findings))
+			}
+			return fmt.Errorf("failed to validate oadpContent: %w", err)
+		}
+		if len(findings) > 0 {
+			h.Log.Info("oadpContent validation failed", "findings", findingStrings(findings))
+			return fmt.Errorf("oadpContent validation failed: %s", findingsMessage(findings))
 		}
 	}
 
@@ -150,6 +186,32 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 	if len(backupSpecs) == 0 {
 		h.Log.Info("No backup specs found, skipping")
 		return bt, nil
+	}
+
+	// Re-validate the parsed oadpContent with the same two-layer validator used at Prep
+	// (ValidateBackupSelection) before capture: the referenced ConfigMaps and the objects
+	// they select can change between Prep and pre-pivot, so changes made after Prep are
+	// detected before pivot. At Upgrade pre-pivot every error is terminal — a
+	// discovery/API error (transient or not) and every finding abort the upgrade (no
+	// requeue, original stateroot stays active) rather than requeue PrePivot indefinitely
+	// and strand the node in the pre-pivot window. This mirrors startBackupFromBackupContent;
+	// the capture below stays fail-closed as defence in depth. Apply-label backups are
+	// excluded (scoped to the annotated objects, whose existence is enforced fail-closed by
+	// fetchResources during the capture below).
+	models := backupSpecsToSelectionModels(backupSpecs)
+	if len(models) > 0 {
+		findings, err := h.ValidateBackupSelection(ctx, models)
+		if err != nil {
+			if len(findings) > 0 {
+				h.Log.Info("oadpContent validation findings at pre-pivot", "findings", findingStrings(findings))
+			}
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("failed to validate oadpContent at pre-pivot: %s", err.Error()))
+		}
+		if len(findings) > 0 {
+			h.Log.Info("oadpContent validation failed at pre-pivot", "findings", findingStrings(findings))
+			return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
+		}
 	}
 
 	sortedGroups, err := SortBackupSpecsByApplyWave(backupSpecs)

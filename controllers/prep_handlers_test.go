@@ -130,6 +130,40 @@ func TestValidateIBUSpecBackupContentFindingRequeues(t *testing.T) {
 	assert.True(t, errors.As(err, &retryable), "a BackupContent finding must requeue Prep, not fail terminally")
 }
 
+// newOadpContentIBU builds an IBU configured with the deprecated spec.oadpContent source.
+func newOadpContentIBU() *ibuv1.ImageBasedUpgrade {
+	return &ibuv1.ImageBasedUpgrade{
+		ObjectMeta: metav1.ObjectMeta{Name: "upgrade"},
+		Spec: ibuv1.ImageBasedUpgradeSpec{
+			SeedImageRef: ibuv1.SeedImageRef{Version: "4.14.9"},
+			//nolint:staticcheck // SA1019: OADPContent is deprecated but still honoured for backward compatibility
+			OADPContent: []ibuv1.ConfigMapRef{{Name: "backup-cm", Namespace: "openshift-adp"}},
+		},
+	}
+}
+
+// TestValidateIBUSpecOadpContentFindingRequeues verifies that a deprecated-oadpContent
+// validation finding is non-terminal at Prep (parity with BackupContent): it is wrapped as
+// retryable so Prep requeues instead of failing, since oadpContent is re-validated
+// terminally at Upgrade pre-pivot.
+func TestValidateIBUSpecOadpContentFindingRequeues(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	mockBR := mock_backuprestore.NewMockBackuperRestorer(ctrl)
+	ibu := newOadpContentIBU()
+	r := newBackupContentValidateReconciler(t, ibu, mockBR)
+
+	mockBR.EXPECT().
+		//nolint:staticcheck // SA1019: OADPContent is deprecated but still honoured for backward compatibility
+		ValidateBackupConfigmaps(gomock.Any(), ibu.Spec.OADPContent).
+		Return(fmt.Errorf("oadpContent validation failed: declared namespace \"missing-ns\" does not exist"))
+
+	err := r.validateIBUSpec(context.Background(), ibu)
+	assert.Error(t, err)
+	var retryable *retryableValidationError
+	assert.True(t, errors.As(err, &retryable), "an oadpContent finding must requeue Prep, not fail terminally")
+}
+
 // TestValidateIBUSpecBackupContentValid verifies a valid BackupContent completes Prep
 // without failing and without annotating the IBU.
 func TestValidateIBUSpecBackupContentValid(t *testing.T) {
@@ -248,6 +282,14 @@ func TestPrepSuccessMessage(t *testing.T) {
 		assert.NoError(t, err)
 		msg := prepCompletedMessage(t, ibu)
 		assert.Contains(t, msg, "validated BackupContent: bc1")
+	})
+
+	t.Run("names validated oadpContent", func(t *testing.T) {
+		ibu := newOadpContentIBU()
+		_, err := prepSuccessDoNotRequeue(logr.Discard(), ibu)
+		assert.NoError(t, err)
+		msg := prepCompletedMessage(t, ibu)
+		assert.Contains(t, msg, "validated oadpContent: backup-cm")
 	})
 
 	t.Run("no application backup configured", func(t *testing.T) {

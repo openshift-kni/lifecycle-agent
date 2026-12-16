@@ -171,6 +171,16 @@ silently applying the leftover backup.
 
 The remaining sections of this document describe the deprecated `oadpContent` path.
 
+> **Note:** `spec.oadpContent` now shares the same two-place, same-implementation
+> validation contract as `spec.backupContent` described above. Its Velero `Backup` CRs
+> are validated through the same two gated layers (structural validation, then the live
+> backup drill), re-validated at Upgrade pre-pivot, and handled the same way per stage:
+> **non-terminal at Prep** (any finding or API/discovery error requeues Prep rather than
+> failing it) and **terminal at Upgrade pre-pivot** (any finding or error aborts the
+> upgrade without requeuing). The `oadpContent`-specific checks (Backup/Restore pairing,
+> apply-wave, and the apply-label annotation) continue to run in addition to the shared
+> validation.
+
 ## Pre-Requisites
 
 - A S3-compatible object storage must be set up and ensure that it's configured and accessible
