@@ -35,6 +35,7 @@ func unitDirectives(t *testing.T, unitPath string) map[string][]string {
 // auto-activates a default DHCP profile on the NIC and keeps it (OCPBUGS-135078). Anything that
 // delays the restore past NetworkManager startup, such as waiting for coreos-update-ca-trust.service
 // like installation-configuration.service does, brings the race back.
+
 // The post-pivot service must load the cluster proxy environment so that every host command
 // (including the etcd image pull for recert) uses the configured proxy.  The leading dash makes
 // the directive optional: on non-proxy clusters the file is absent and the service starts
