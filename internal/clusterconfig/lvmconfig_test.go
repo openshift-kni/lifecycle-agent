@@ -260,13 +260,13 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 		name    string
 		objs    []client.Object
 		wantErr bool
-		errMsg  string
+		errMsgs []string
 	}{
 		{
 			name:    "forceWipeDevicesAndDestroyAllData is true",
 			objs:    []client.Object{lvCRD, lvWithForceWipe},
 			wantErr: true,
-			errMsg:  "forceWipeDevicesAndDestroyAllData: true",
+			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
 		},
 		{
 			name:    "forceWipeDevicesAndDestroyAllData is false",
@@ -288,6 +288,12 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 			objs:    []client.Object{lvCRD},
 			wantErr: false,
 		},
+		{
+			name:    "multiple LocalVolumes with mixed settings",
+			objs:    []client.Object{lvCRD, lvWithoutForceWipe, lvWithForceWipe},
+			wantErr: true,
+			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+		},
 	}
 
 	for _, tc := range testcases {
@@ -297,7 +303,9 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 			err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
 			if tc.wantErr {
 				assert.Error(t, err)
-				assert.Contains(t, err.Error(), tc.errMsg)
+				for _, msg := range tc.errMsgs {
+					assert.Contains(t, err.Error(), msg)
+				}
 			} else {
 				assert.NoError(t, err)
 			}
