@@ -769,6 +769,62 @@ func TestPatchPVsReclaimPolicyCleanupFailureSurfacedWithOriginal(t *testing.T) {
 		"a cleanup failure must be surfaced alongside the original patch failure")
 }
 
+// TestPatchPVsReclaimPolicyRestoresPersistedButErroredPVWhenPatchedEmpty verifies the
+// partial-failure recovery covers a PV whose Update persisted server-side but returned a
+// retryable error. Such a PV is marked Retain on-cluster yet, because its fresh-read
+// eligibility check fails on re-read, is not counted in the local `patched` slice. When a
+// later PV then fails terminally, the restore must still run (even though `patched` is
+// empty) and revert the persisted-but-errored PV using the on-cluster marker; otherwise it
+// would stay Retain until Idle cleanup.
+func TestPatchPVsReclaimPolicyRestoresPersistedButErroredPVWhenPatchedEmpty(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	var pv1Patched bool
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(
+			lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false),
+			lvmsPV("pv2", corev1.PersistentVolumeReclaimDelete, false),
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				pv, ok := obj.(*corev1.PersistentVolume)
+				if !ok {
+					return cl.Update(ctx, obj, opts...)
+				}
+				// pv2 always fails terminally (never persists), forcing the terminal path
+				// with an empty `patched` slice (pv1 was not counted, see below).
+				if pv.Name == "pv2" {
+					return k8serrors.NewServiceUnavailable("pv2 apiserver unavailable")
+				}
+				// pv1's first patch (to Retain) persists to the store but reports a retryable
+				// error. On retry, the re-read sees Retain, the eligibility check fails, and
+				// no further Update is issued, so pv1 is left marked on-cluster but not
+				// counted in `patched`. pv1's later restore (back to Delete) succeeds.
+				if pv.Name == "pv1" && pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimRetain && !pv1Patched {
+					pv1Patched = true
+					if err := cl.Update(ctx, obj, opts...); err != nil {
+						return err //nolint:wrapcheck
+					}
+					return k8serrors.NewServiceUnavailable("pv1 apiserver unavailable after write committed")
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.Error(t, err, "pv2's persistent failure must be terminal")
+	assert.Contains(t, err.Error(), "pv2", "the terminal error must name the PV that failed")
+
+	// pv1 persisted its Retain write but was not counted; the empty-`patched` restore
+	// path must still revert it via the on-cluster marker.
+	pv1 := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv1.Spec.PersistentVolumeReclaimPolicy,
+		"a persisted-but-errored PV must be restored even when the local patched slice is empty")
+	assert.NotContains(t, pv1.GetAnnotations(), updatedReclaimPolicyAnnotation,
+		"the updated-reclaim-policy annotation must be cleared on restore")
+}
+
 // TestRestorePVsReclaimPolicyConflictRetrySucceeds verifies the restore path has the same
 // conflict-aware retry as the patch path: a 409 is resolved by re-reading and retrying.
 func TestRestorePVsReclaimPolicyConflictRetrySucceeds(t *testing.T) {

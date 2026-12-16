@@ -41,10 +41,13 @@ const reclaimPolicyUpdatedValue = "true"
 // terminal. This runs at Upgrade pre-pivot where every error aborts the upgrade, so a single
 // conflict, timeout, or throttle must not fail an otherwise recoverable patch.
 //
-// If the patch fails after some PVs were already changed to Retain, those PVs would
+// If the patch fails after any PV was already changed to Retain, those PVs would
 // otherwise stay Retain until Idle cleanup; this attempts to restore their previous
-// reclaim policy (bounded, in-operation recovery) before returning the terminal failure. A
-// cleanup failure is surfaced alongside — never replacing — the original patch failure.
+// reclaim policy (bounded, in-operation recovery) before returning the terminal failure.
+// The restore is attempted even when no PV was locally counted as patched, so a PV whose
+// Update persisted server-side but returned a retryable error (and was therefore not
+// counted) is still reverted. A cleanup failure is surfaced alongside — never replacing —
+// the original patch failure.
 func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
 	pvList := &corev1.PersistentVolumeList{}
 	if err := h.List(ctx, pvList); err != nil {
@@ -90,15 +93,18 @@ func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
 		})
 		if err != nil {
 			patchErr := fmt.Errorf("failed to update PersistentVolume %s: %w", pv.Name, err)
-			if len(patched) == 0 {
-				return patchErr
-			}
-			// Some PVs were already patched to Retain before this failure. Attempt to
-			// restore their previous reclaim policy so a PVC deleted before Idle cleanup is
-			// not retained instead of deleted. RestorePVsReclaimPolicy reverts exactly the
-			// PVs carrying updatedReclaimPolicyAnnotation, i.e. the ones patched above (the
-			// PV whose update just failed did not persist the annotation).
-			h.Log.Info("Patch failed after PVs were already changed; attempting to restore their reclaim policy",
+			// Attempt to restore any PVs already changed to Retain before returning the
+			// terminal failure. This runs even when the local `patched` slice is empty: a
+			// PV whose Update persisted server-side but returned a retryable error is
+			// marked Retain on-cluster yet (correctly) not counted in `patched`, because
+			// its fresh-read eligibility check fails when re-read (its policy is no longer
+			// Delete). RestorePVsReclaimPolicy reverts exactly the PVs carrying
+			// updatedReclaimPolicyAnnotation by re-listing the cluster — the on-cluster
+			// marker is the real source of truth, not the local slice — so it reverts
+			// those PVs too. Without this, such a PV would stay Retain until Idle cleanup,
+			// contrary to the in-operation partial-failure recovery contract. When nothing
+			// was actually marked, the restore is a harmless no-op (a single extra List).
+			h.Log.Info("Patch failed; attempting to restore the reclaim policy of any already-changed PVs",
 				"patched", patched, "error", patchErr.Error())
 			if restoreErr := h.RestorePVsReclaimPolicy(ctx); restoreErr != nil {
 				return fmt.Errorf("%w; additionally failed to restore reclaim policies of already-patched PVs: %w", patchErr, restoreErr)
