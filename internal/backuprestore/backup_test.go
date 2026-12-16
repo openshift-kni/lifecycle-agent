@@ -19,6 +19,7 @@ package backuprestore
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
 	"github.com/stretchr/testify/assert"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,6 +40,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var (
@@ -612,4 +615,182 @@ func TestRestorePVsReclaimPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// lvmsPV builds a TopoLVM-provisioned PersistentVolume with the given reclaim policy,
+// optionally carrying the updated-reclaim-policy annotation (i.e. already patched to
+// Retain by LCA).
+func lvmsPV(name string, policy corev1.PersistentVolumeReclaimPolicy, patched bool) *corev1.PersistentVolume {
+	annotations := map[string]string{topolvmAnnotation: topolvmValue}
+	if patched {
+		annotations[updatedReclaimPolicyAnnotation] = "true"
+	}
+	return &corev1.PersistentVolume{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Annotations: annotations},
+		Spec:       corev1.PersistentVolumeSpec{PersistentVolumeReclaimPolicy: policy},
+	}
+}
+
+// getPV reads a PersistentVolume by name from the client.
+func getPV(t *testing.T, c client.Client, name string) *corev1.PersistentVolume {
+	t.Helper()
+	pv := &corev1.PersistentVolume{}
+	assert.NoError(t, c.Get(context.Background(), client.ObjectKey{Name: name}, pv))
+	return pv
+}
+
+// TestPatchPVsReclaimPolicyConflictRetrySucceeds verifies that an update conflict (409) is
+// resolved by re-reading the PV and retrying the update, so a conflict does not fail the
+// patch.
+func TestPatchPVsReclaimPolicyConflictRetrySucceeds(t *testing.T) {
+	var updates int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				if updates == 1 {
+					return k8serrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, obj.GetName(),
+						fmt.Errorf("the object has been modified"))
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, updates, "a conflict must be retried once then succeed")
+	pv := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.Equal(t, "true", pv.GetAnnotations()[updatedReclaimPolicyAnnotation])
+}
+
+// TestPatchPVsReclaimPolicyTransientRetrySucceeds verifies that a transient API failure
+// (e.g. service unavailable) that succeeds within the bounded retry/backoff does not fail
+// the patch.
+func TestPatchPVsReclaimPolicyTransientRetrySucceeds(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	var updates int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				if updates == 1 {
+					return k8serrors.NewServiceUnavailable("apiserver temporarily unavailable")
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, updates, "a transient failure must be retried then succeed")
+	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, getPV(t, c, "pv1").Spec.PersistentVolumeReclaimPolicy)
+}
+
+// TestPatchPVsReclaimPolicyPersistentFailureIsTerminalAndRestores verifies that a failure
+// that persists after conflict-aware and transient-error retries is terminal, and that PVs
+// already patched before the failure are restored to their previous reclaim policy (a
+// partial patch is rolled back).
+func TestPatchPVsReclaimPolicyPersistentFailureIsTerminalAndRestores(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(
+			lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false),
+			lvmsPV("pv2", corev1.PersistentVolumeReclaimDelete, false),
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				// pv2's patch always fails with a persistent transient error; pv1 (patch and
+				// its subsequent restore) succeeds.
+				if obj.GetName() == "pv2" {
+					return k8serrors.NewServiceUnavailable("pv2 apiserver unavailable")
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.Error(t, err, "a failure persisting past the retries must be terminal")
+	assert.Contains(t, err.Error(), "pv2", "the terminal error must name the PV that failed")
+
+	// pv1 was patched before pv2 failed, so it is restored to its previous policy and the
+	// annotation is cleared.
+	pv1 := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv1.Spec.PersistentVolumeReclaimPolicy,
+		"an already-patched PV must be restored after a partial patch failure")
+	assert.NotContains(t, pv1.GetAnnotations(), updatedReclaimPolicyAnnotation,
+		"the updated-reclaim-policy annotation must be cleared on restore")
+
+	// pv2 never changed (its update failed), so it stays at its original policy.
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, getPV(t, c, "pv2").Spec.PersistentVolumeReclaimPolicy)
+}
+
+// TestPatchPVsReclaimPolicyCleanupFailureSurfacedWithOriginal verifies that when restoring
+// the already-patched PVs also fails, the returned error carries both the original patch
+// failure and the cleanup failure (the cleanup failure never hides the original).
+func TestPatchPVsReclaimPolicyCleanupFailureSurfacedWithOriginal(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(
+			lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false),
+			lvmsPV("pv2", corev1.PersistentVolumeReclaimDelete, false),
+		).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				pv, ok := obj.(*corev1.PersistentVolume)
+				if !ok {
+					return cl.Update(ctx, obj, opts...)
+				}
+				// pv2's patch always fails. pv1's patch (to Retain) succeeds, but its restore
+				// (back to Delete) fails, so the cleanup after the partial failure also fails.
+				if pv.Name == "pv2" {
+					return k8serrors.NewServiceUnavailable("pv2 apiserver unavailable")
+				}
+				if pv.Name == "pv1" && pv.Spec.PersistentVolumeReclaimPolicy == corev1.PersistentVolumeReclaimDelete {
+					return k8serrors.NewServiceUnavailable("pv1 restore apiserver unavailable")
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "pv2", "the original patch failure must be preserved")
+	assert.Contains(t, err.Error(), "additionally failed to restore",
+		"a cleanup failure must be surfaced alongside the original patch failure")
+}
+
+// TestRestorePVsReclaimPolicyConflictRetrySucceeds verifies the restore path has the same
+// conflict-aware retry as the patch path: a 409 is resolved by re-reading and retrying.
+func TestRestorePVsReclaimPolicyConflictRetrySucceeds(t *testing.T) {
+	var updates int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimRetain, true)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				if updates == 1 {
+					return k8serrors.NewConflict(schema.GroupResource{Resource: "persistentvolumes"}, obj.GetName(),
+						fmt.Errorf("the object has been modified"))
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.RestorePVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, updates, "a conflict must be retried once then succeed")
+	pv := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.NotContains(t, pv.GetAnnotations(), updatedReclaimPolicyAnnotation)
 }
