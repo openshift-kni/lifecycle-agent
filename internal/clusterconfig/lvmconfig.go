@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/go-logr/logr"
 	"github.com/openshift-kni/lifecycle-agent/internal/common"
 	"github.com/openshift-kni/lifecycle-agent/utils"
 	cp "github.com/otiai10/copy"
@@ -30,8 +31,8 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // +kubebuilder:rbac:groups=local.storage.openshift.io,resources=localvolumes,verbs=get;list;watch
@@ -138,5 +139,61 @@ func (r *UpgradeClusterConfigGather) fetchLocalVolumes(ctx context.Context, mani
 		}
 	}
 
+	return nil
+}
+
+// ValidateLocalVolumeForceWipe checks all LocalVolume CRs for
+// forceWipeDevicesAndDestroyAllData: true in any storageClassDevices entry.
+// If found, it returns an error so the Prep phase can reject the upgrade
+// before data loss occurs. When LSO is not installed (CRD absent), the
+// check is skipped gracefully.
+func ValidateLocalVolumeForceWipe(ctx context.Context, c client.Client, log logr.Logger) error {
+	log.Info("Validating LocalVolume CRs for forceWipeDevicesAndDestroyAllData")
+
+	crd := &apiextensionsv1.CustomResourceDefinition{}
+	if err := c.Get(ctx, types.NamespacedName{Name: "localvolumes.local.storage.openshift.io"}, crd); err != nil {
+		if k8serrors.IsNotFound(err) {
+			log.Info("LocalVolume CRD is not found, skipping forceWipeDevicesAndDestroyAllData validation")
+			return nil
+		}
+		return fmt.Errorf("failed to get LocalVolume CRD: %w", err)
+	}
+
+	lvsList := &unstructured.UnstructuredList{}
+	lvsList.SetGroupVersionKind(schema.GroupVersionKind{
+		Group:   "local.storage.openshift.io",
+		Kind:    "LocalVolumeList",
+		Version: "v1",
+	})
+	if err := c.List(ctx, lvsList); err != nil {
+		return fmt.Errorf("failed to list LocalVolumes: %w", err)
+	}
+
+	for _, lv := range lvsList.Items {
+		lvSpec, ok := lv.Object["spec"].(map[string]any)
+		if !ok {
+			continue
+		}
+		scDevices, exists := lvSpec["storageClassDevices"].([]any)
+		if !exists {
+			continue
+		}
+		for _, sc := range scDevices {
+			scMap, ok := sc.(map[string]any)
+			if !ok {
+				continue
+			}
+			if forceWipe, exists := scMap["forceWipeDevicesAndDestroyAllData"]; exists {
+				if wipe, ok := forceWipe.(bool); ok && wipe {
+					return fmt.Errorf(
+						"LocalVolume %s/%s has forceWipeDevicesAndDestroyAllData: true which will cause data loss during upgrade; "+
+							"set it to false before proceeding with the upgrade",
+						lv.GetNamespace(), lv.GetName())
+				}
+			}
+		}
+	}
+
+	log.Info("LocalVolume forceWipeDevicesAndDestroyAllData validation passed")
 	return nil
 }

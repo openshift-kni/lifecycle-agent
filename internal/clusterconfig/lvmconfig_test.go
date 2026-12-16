@@ -199,6 +199,112 @@ func TestFetchLvmConfig(t *testing.T) {
 	}
 }
 
+func TestValidateLocalVolumeForceWipe(t *testing.T) {
+	lvWithForceWipe := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-wipe",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc1",
+						"forceWipeDevicesAndDestroyAllData": true,
+					},
+				},
+			},
+		},
+	}
+
+	lvWithoutForceWipe := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-safe",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc1",
+						"forceWipeDevicesAndDestroyAllData": false,
+					},
+				},
+			},
+		},
+	}
+
+	lvWithForceWipeOmitted := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-omitted",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName": "local-sc1",
+					},
+				},
+			},
+		},
+	}
+
+	testcases := []struct {
+		name    string
+		objs    []client.Object
+		wantErr bool
+		errMsg  string
+	}{
+		{
+			name:    "forceWipeDevicesAndDestroyAllData is true",
+			objs:    []client.Object{lvCRD, lvWithForceWipe},
+			wantErr: true,
+			errMsg:  "forceWipeDevicesAndDestroyAllData: true",
+		},
+		{
+			name:    "forceWipeDevicesAndDestroyAllData is false",
+			objs:    []client.Object{lvCRD, lvWithoutForceWipe},
+			wantErr: false,
+		},
+		{
+			name:    "forceWipeDevicesAndDestroyAllData is omitted",
+			objs:    []client.Object{lvCRD, lvWithForceWipeOmitted},
+			wantErr: false,
+		},
+		{
+			name:    "no LocalVolume CRD (LSO not installed)",
+			objs:    []client.Object{},
+			wantErr: false,
+		},
+		{
+			name:    "no LocalVolume CRs exist",
+			objs:    []client.Object{lvCRD},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(tc.objs...).Build()
+
+			err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+			if tc.wantErr {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), tc.errMsg)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestFetchLvmConfig_FetchLocalVolumesErrorWrapping(t *testing.T) {
 	tmpDir := t.TempDir()
 	hostPath = filepath.Join(tmpDir, "host")
