@@ -35,6 +35,18 @@ func unitDirectives(t *testing.T, unitPath string) map[string][]string {
 // auto-activates a default DHCP profile on the NIC and keeps it (OCPBUGS-135078). Anything that
 // delays the restore past NetworkManager startup, such as waiting for coreos-update-ca-trust.service
 // like installation-configuration.service does, brings the race back.
+// The post-pivot service must load the cluster proxy environment so that every host command
+// (including the etcd image pull for recert) uses the configured proxy.  The leading dash makes
+// the directive optional: on non-proxy clusters the file is absent and the service starts
+// normally without proxy variables. See OCPBUGS-140664.
+func TestInstallationConfigurationServiceProxyEnv(t *testing.T) {
+	directives := unitDirectives(t, filepath.Join("installation_configuration_files", "services", "installation-configuration.service"))
+
+	assert.Equal(t, []string{"-/etc/mco/proxy.env"}, directives["EnvironmentFile"],
+		"installation-configuration.service must load the proxy env file with optional prefix")
+	assert.Equal(t, []string{"/usr/local/bin/lca-cli post-pivot"}, directives["ExecStart"])
+}
+
 func TestRestoreNMConnectionsServiceOrdering(t *testing.T) {
 	directives := unitDirectives(t, filepath.Join("installation_configuration_files", "services", "lca-restore-nmconnections.service"))
 
