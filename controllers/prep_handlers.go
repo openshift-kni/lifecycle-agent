@@ -609,7 +609,7 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 
 			r.Log.Info("Validating LocalVolume forceWipeDevicesAndDestroyAllData setting")
 			if err := clusterconfig.ValidateLocalVolumeForceWipe(ctx, r.Client, r.Log); err != nil {
-				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed LocalVolume validation: %s", err.Error()), ibu)
+				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate LocalVolume forceWipe setting: %s", err.Error()), ibu)
 			}
 
 			r.Log.Info("Validating IBU spec")

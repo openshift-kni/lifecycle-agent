@@ -256,6 +256,29 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 		},
 	}
 
+	lvWithMixedStorageClassDevices := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-mixed-sc",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc-safe",
+						"forceWipeDevicesAndDestroyAllData": false,
+					},
+					map[string]any{
+						"storageClassName":                  "local-sc-wipe",
+						"forceWipeDevicesAndDestroyAllData": true,
+					},
+				},
+			},
+		},
+	}
+
 	testcases := []struct {
 		name    string
 		objs    []client.Object
@@ -293,6 +316,12 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 			objs:    []client.Object{lvCRD, lvWithoutForceWipe, lvWithForceWipe},
 			wantErr: true,
 			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+		},
+		{
+			name:    "single LocalVolume with mixed storageClassDevices entries",
+			objs:    []client.Object{lvCRD, lvWithMixedStorageClassDevices},
+			wantErr: true,
+			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-mixed-sc"},
 		},
 	}
 

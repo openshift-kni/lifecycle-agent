@@ -148,7 +148,6 @@ func (r *UpgradeClusterConfigGather) fetchLocalVolumes(ctx context.Context, mani
 // before data loss occurs. When LSO is not installed (CRD absent), the
 // check is skipped gracefully.
 func ValidateLocalVolumeForceWipe(ctx context.Context, c client.Client, log logr.Logger) error {
-	log.Info("Validating LocalVolume CRs for forceWipeDevicesAndDestroyAllData")
 
 	crd := &apiextensionsv1.CustomResourceDefinition{}
 	if err := c.Get(ctx, types.NamespacedName{Name: "localvolumes.local.storage.openshift.io"}, crd); err != nil {
