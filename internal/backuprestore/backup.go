@@ -69,12 +69,24 @@ func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
 		}
 
 		h.Log.Info("Patching persistentVolumeReclaimPolicy to Retain", "pv-name", pv.Name)
-		err := h.updatePVReclaimPolicyWithRetry(ctx, pv.Name, func(p *corev1.PersistentVolume) {
+		updated, err := h.updatePVReclaimPolicyWithRetry(ctx, pv.Name, func(p *corev1.PersistentVolume) bool {
+			// Re-check eligibility on the freshly fetched PV: its policy may have changed
+			// between the List above and the Get inside the retry. Only patch a PV that is
+			// still an LVMS volume with a Delete reclaim policy; otherwise leave it untouched
+			// so we never stamp the marker on (and later revert to Delete) a PV another writer
+			// deliberately moved to Retain.
+			if p.GetAnnotations()[topolvmAnnotation] != topolvmValue ||
+				p.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+				h.Log.Info("WARNING: PV reclaim policy was mutated between list and get; skipping patch to avoid data loss",
+					"pv-name", p.Name, "reclaim-policy", p.Spec.PersistentVolumeReclaimPolicy)
+				return false
+			}
 			p.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
 			if p.Annotations == nil {
 				p.Annotations = map[string]string{}
 			}
 			p.Annotations[updatedReclaimPolicyAnnotation] = reclaimPolicyUpdatedValue
+			return true
 		})
 		if err != nil {
 			patchErr := fmt.Errorf("failed to update PersistentVolume %s: %w", pv.Name, err)
@@ -92,6 +104,11 @@ func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
 				return fmt.Errorf("%w; additionally failed to restore reclaim policies of already-patched PVs: %w", patchErr, restoreErr)
 			}
 			return patchErr
+		}
+		if !updated {
+			// The PV no longer qualified when re-read (another writer changed it between
+			// list and get); it was left unchanged, so do not count it as patched.
+			continue
 		}
 		patched = append(patched, pv.Name)
 	}
@@ -125,9 +142,19 @@ func (h *BRHandler) RestorePVsReclaimPolicy(ctx context.Context) error {
 		}
 
 		h.Log.Info("Restoring back the persistentVolumeReclaimPolicy to Delete", "pv-name", pv.Name)
-		if err := h.updatePVReclaimPolicyWithRetry(ctx, pv.Name, func(p *corev1.PersistentVolume) {
+		if _, err := h.updatePVReclaimPolicyWithRetry(ctx, pv.Name, func(p *corev1.PersistentVolume) bool {
+			// Re-check the marker on the freshly fetched PV: another writer may have removed
+			// updatedReclaimPolicyAnnotation between the List above and the Get inside the
+			// retry. Only revert PVs LCA actually patched; otherwise leave the PV unchanged so
+			// we never force Delete onto a PV LCA no longer owns.
+			if p.GetAnnotations()[updatedReclaimPolicyAnnotation] != reclaimPolicyUpdatedValue {
+				h.Log.Info("WARNING: PV updated-reclaim-policy marker was removed between list and get; skipping restore",
+					"pv-name", p.Name)
+				return false
+			}
 			p.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimDelete
 			delete(p.Annotations, updatedReclaimPolicyAnnotation)
+			return true
 		}); err != nil {
 			return fmt.Errorf("failed to update PersistentVolume %s: %w", pv.Name, err)
 		}
@@ -146,17 +173,34 @@ func (h *BRHandler) RestorePVsReclaimPolicy(ctx context.Context) error {
 //     handling used elsewhere on the backup/restore paths.
 //
 // The PV is always re-read from the API server (never taken from a stale list) so the write
-// carries the latest resourceVersion and does not clobber a concurrent change. Only a
-// failure that persists after both layers is returned.
-func (h *BRHandler) updatePVReclaimPolicyWithRetry(ctx context.Context, name string, mutate func(pv *corev1.PersistentVolume)) error {
-	return retryWithBackoff(ctx, func() error {
+// carries the latest resourceVersion and does not clobber a concurrent change.
+//
+// mutate re-checks eligibility on the freshly fetched PV and returns false when the PV no
+// longer qualifies for the change (another writer mutated it between the caller's List and
+// this Get). In that case the PV is left untouched, no Update is issued, and the returned
+// bool is false so the caller can avoid counting it. Only a failure that persists after both
+// retry layers is returned as an error.
+func (h *BRHandler) updatePVReclaimPolicyWithRetry(ctx context.Context, name string, mutate func(pv *corev1.PersistentVolume) bool) (bool, error) {
+	var updated bool
+	err := retryWithBackoff(ctx, func() error {
 		return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			pv := &corev1.PersistentVolume{}
 			if err := h.Get(ctx, client.ObjectKey{Name: name}, pv); err != nil {
 				return err //nolint:wrapcheck
 			}
-			mutate(pv)
-			return h.Update(ctx, pv) //nolint:wrapcheck
+			if !mutate(pv) {
+				updated = false
+				return nil
+			}
+			if err := h.Update(ctx, pv); err != nil {
+				return err //nolint:wrapcheck
+			}
+			updated = true
+			return nil
 		})
 	})
+	if err != nil {
+		return false, err
+	}
+	return updated, nil
 }

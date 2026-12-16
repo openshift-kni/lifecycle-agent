@@ -794,3 +794,79 @@ func TestRestorePVsReclaimPolicyConflictRetrySucceeds(t *testing.T) {
 	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv.Spec.PersistentVolumeReclaimPolicy)
 	assert.NotContains(t, pv.GetAnnotations(), updatedReclaimPolicyAnnotation)
 }
+
+// TestPatchPVsReclaimPolicySkipsPVChangedBetweenListAndGet verifies the TOCTOU guard on the
+// patch path: if a PV selected by List (LVMS + Delete) is changed to Retain by another writer
+// before the Get inside the retry, the patch callback re-checks eligibility on the fetched PV,
+// leaves it unchanged, and issues no Update (so the PV is never marked and later reverted to
+// Delete, which would discard data the other writer chose to keep).
+func TestPatchPVsReclaimPolicySkipsPVChangedBetweenListAndGet(t *testing.T) {
+	var updates, gets int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// Simulate a concurrent writer flipping pv1 to Retain between List and Get. Only the
+			// operation's first Get sees the race; later verification reads see the real store.
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := cl.Get(ctx, key, obj, opts...); err != nil {
+					return err //nolint:wrapcheck
+				}
+				gets++
+				if pv, ok := obj.(*corev1.PersistentVolume); ok && pv.Name == "pv1" && gets == 1 {
+					pv.Spec.PersistentVolumeReclaimPolicy = corev1.PersistentVolumeReclaimRetain
+				}
+				return nil
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 0, updates, "a PV no longer eligible when re-read must not be updated")
+	// The stored PV is untouched: still Delete, no updated-reclaim-policy marker.
+	pv := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.NotContains(t, pv.GetAnnotations(), updatedReclaimPolicyAnnotation,
+		"a skipped PV must not be marked as patched")
+}
+
+// TestRestorePVsReclaimPolicySkipsPVChangedBetweenListAndGet verifies the TOCTOU guard on the
+// restore path: if the updated-reclaim-policy marker is removed from a selected PV before the
+// Get inside the retry, the restore callback re-checks the marker on the fetched PV, leaves it
+// unchanged, and issues no Update (so LCA never forces Delete onto a PV it no longer owns).
+func TestRestorePVsReclaimPolicySkipsPVChangedBetweenListAndGet(t *testing.T) {
+	var updates, gets int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimRetain, true)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			// Simulate a concurrent writer removing the marker between List and Get. Only the
+			// operation's first Get sees the race; later verification reads see the real store.
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := cl.Get(ctx, key, obj, opts...); err != nil {
+					return err //nolint:wrapcheck
+				}
+				gets++
+				if pv, ok := obj.(*corev1.PersistentVolume); ok && pv.Name == "pv1" && gets == 1 {
+					delete(pv.Annotations, updatedReclaimPolicyAnnotation)
+				}
+				return nil
+			},
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				updates++
+				return cl.Update(ctx, obj, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.RestorePVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 0, updates, "a PV whose marker was removed when re-read must not be updated")
+	// The stored PV is untouched: still Retain with its marker intact.
+	pv := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.Equal(t, "true", pv.GetAnnotations()[updatedReclaimPolicyAnnotation])
+}
