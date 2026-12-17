@@ -19,6 +19,7 @@ package clusterconfig
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var (
@@ -376,6 +378,42 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateLocalVolumeForceWipe_TransientErrors(t *testing.T) {
+	t.Run("non-NotFound CRD Get error is not misclassified as ForceWipeValidationError", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(lvCRD).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+					return fmt.Errorf("apiserver unavailable")
+				},
+			}).Build()
+
+		err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "failed to get LocalVolume CRD")
+			var forceWipeErr *ForceWipeValidationError
+			assert.False(t, errors.As(err, &forceWipeErr),
+				"transient CRD Get error must not be classified as ForceWipeValidationError")
+		}
+	})
+
+	t.Run("LocalVolume List error is not misclassified as ForceWipeValidationError", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(lvCRD).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+					return fmt.Errorf("apiserver unavailable")
+				},
+			}).Build()
+
+		err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "failed to list LocalVolumes")
+			var forceWipeErr *ForceWipeValidationError
+			assert.False(t, errors.As(err, &forceWipeErr),
+				"transient List error must not be classified as ForceWipeValidationError")
+		}
+	})
 }
 
 func TestFetchLvmConfig_FetchLocalVolumesErrorWrapping(t *testing.T) {
