@@ -18,6 +18,7 @@ package clusterconfig
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -280,16 +281,18 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 	}
 
 	testcases := []struct {
-		name    string
-		objs    []client.Object
-		wantErr bool
-		errMsgs []string
+		name           string
+		objs           []client.Object
+		wantErr        bool
+		wantOffenders  []string
+		errMsgs        []string
 	}{
 		{
-			name:    "forceWipeDevicesAndDestroyAllData is true",
-			objs:    []client.Object{lvCRD, lvWithForceWipe},
-			wantErr: true,
-			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+			name:          "forceWipeDevicesAndDestroyAllData is true",
+			objs:          []client.Object{lvCRD, lvWithForceWipe},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-wipe"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
 		},
 		{
 			name:    "forceWipeDevicesAndDestroyAllData is false",
@@ -312,16 +315,18 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 			wantErr: false,
 		},
 		{
-			name:    "multiple LocalVolumes with mixed settings",
-			objs:    []client.Object{lvCRD, lvWithoutForceWipe, lvWithForceWipe},
-			wantErr: true,
-			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+			name:          "multiple LocalVolumes with mixed settings",
+			objs:          []client.Object{lvCRD, lvWithoutForceWipe, lvWithForceWipe},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-wipe"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
 		},
 		{
-			name:    "single LocalVolume with mixed storageClassDevices entries",
-			objs:    []client.Object{lvCRD, lvWithMixedStorageClassDevices},
-			wantErr: true,
-			errMsgs: []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-mixed-sc"},
+			name:          "single LocalVolume with mixed storageClassDevices entries",
+			objs:          []client.Object{lvCRD, lvWithMixedStorageClassDevices},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-mixed-sc"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-mixed-sc"},
 		},
 	}
 
@@ -334,6 +339,11 @@ func TestValidateLocalVolumeForceWipe(t *testing.T) {
 				assert.Error(t, err)
 				for _, msg := range tc.errMsgs {
 					assert.Contains(t, err.Error(), msg)
+				}
+				// Verify the error is a ForceWipeValidationError with the expected offenders
+				var forceWipeErr *ForceWipeValidationError
+				if assert.True(t, errors.As(err, &forceWipeErr), "expected ForceWipeValidationError") {
+					assert.ElementsMatch(t, tc.wantOffenders, forceWipeErr.Offenders)
 				}
 			} else {
 				assert.NoError(t, err)

@@ -607,9 +607,13 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 				return prepFailDoNotRequeue(r.Log, "container storage mountpoint target not found", ibu)
 			}
 
-			r.Log.Info("Validating LocalVolume forceWipeDevicesAndDestroyAllData setting")
-			if err := clusterconfig.ValidateLocalVolumeForceWipe(ctx, r.Client, r.Log); err != nil {
-				return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate LocalVolume forceWipe setting: %s", err.Error()), ibu)
+			r.Log.Info("Validating LocalVolume configuration")
+			if err := clusterconfig.ValidateLocalVolumeForceWipe(ctx, r.NoncachedClient, r.Log); err != nil {
+				var forceWipeErr *clusterconfig.ForceWipeValidationError
+				if errors.As(err, &forceWipeErr) {
+					return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate LocalVolume configuration: %s", err.Error()), ibu)
+				}
+				return requeueWithError(fmt.Errorf("failed to validate LocalVolume configuration: %w", err))
 			}
 
 			r.Log.Info("Validating IBU spec")

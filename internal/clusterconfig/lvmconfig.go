@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/go-logr/logr"
 	"github.com/openshift-kni/lifecycle-agent/internal/common"
@@ -142,17 +143,35 @@ func (r *UpgradeClusterConfigGather) fetchLocalVolumes(ctx context.Context, mani
 	return nil
 }
 
+// ForceWipeValidationError indicates that one or more LocalVolume CRs have
+// forceWipeDevicesAndDestroyAllData: true, which would cause data loss during
+// an image-based upgrade. The caller should treat this as a terminal validation
+// failure (not a transient API error).
+type ForceWipeValidationError struct {
+	Offenders []string // "namespace/name" of each offending LocalVolume
+}
+
+func (e *ForceWipeValidationError) Error() string {
+	return fmt.Sprintf(
+		"LocalVolume(s) %s have forceWipeDevicesAndDestroyAllData: true which will cause data loss during upgrade; "+
+			"set it to false before proceeding with the upgrade",
+		strings.Join(e.Offenders, ", "))
+}
+
 // ValidateLocalVolumeForceWipe checks all LocalVolume CRs for
 // forceWipeDevicesAndDestroyAllData: true in any storageClassDevices entry.
-// If found, it returns an error so the Prep phase can reject the upgrade
-// before data loss occurs. When LSO is not installed (CRD absent), the
-// check is skipped gracefully.
-func ValidateLocalVolumeForceWipe(ctx context.Context, c client.Client, log logr.Logger) error {
-
+// If found, it returns a *ForceWipeValidationError so the caller can
+// distinguish a definitive validation finding from a transient API error.
+// When LSO is not installed (CRD absent), the check is skipped gracefully.
+//
+// The function accepts client.Reader (not client.Client) so callers pass the
+// non-cached API reader, ensuring the safety gate is never defeated by a
+// stale cache.
+func ValidateLocalVolumeForceWipe(ctx context.Context, r client.Reader, log logr.Logger) error {
 	crd := &apiextensionsv1.CustomResourceDefinition{}
-	if err := c.Get(ctx, types.NamespacedName{Name: "localvolumes.local.storage.openshift.io"}, crd); err != nil {
+	if err := r.Get(ctx, types.NamespacedName{Name: "localvolumes.local.storage.openshift.io"}, crd); err != nil {
 		if k8serrors.IsNotFound(err) {
-			log.Info("LocalVolume CRD is not found, skipping forceWipeDevicesAndDestroyAllData validation")
+			log.Info("LocalVolume CRD not found, skipping validation")
 			return nil
 		}
 		return fmt.Errorf("failed to get LocalVolume CRD: %w", err)
@@ -164,10 +183,11 @@ func ValidateLocalVolumeForceWipe(ctx context.Context, c client.Client, log logr
 		Kind:    "LocalVolumeList",
 		Version: "v1",
 	})
-	if err := c.List(ctx, lvsList); err != nil {
+	if err := r.List(ctx, lvsList); err != nil {
 		return fmt.Errorf("failed to list LocalVolumes: %w", err)
 	}
 
+	var offenders []string
 	for _, lv := range lvsList.Items {
 		lvSpec, ok := lv.Object["spec"].(map[string]any)
 		if !ok {
@@ -184,15 +204,16 @@ func ValidateLocalVolumeForceWipe(ctx context.Context, c client.Client, log logr
 			}
 			if forceWipe, exists := scMap["forceWipeDevicesAndDestroyAllData"]; exists {
 				if wipe, ok := forceWipe.(bool); ok && wipe {
-					return fmt.Errorf(
-						"LocalVolume %s/%s has forceWipeDevicesAndDestroyAllData: true which will cause data loss during upgrade; "+
-							"set it to false before proceeding with the upgrade",
-						lv.GetNamespace(), lv.GetName())
+					offenders = append(offenders, fmt.Sprintf("%s/%s", lv.GetNamespace(), lv.GetName()))
+					break // one offending entry is enough to flag this LV
 				}
 			}
 		}
 	}
 
-	log.Info("LocalVolume forceWipeDevicesAndDestroyAllData validation passed")
+	if len(offenders) > 0 {
+		return &ForceWipeValidationError{Offenders: offenders}
+	}
+
 	return nil
 }
