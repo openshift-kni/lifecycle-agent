@@ -117,7 +117,7 @@ else
         rc=0
         install_exists || rc=$?
         if [[ "${rc}" == "0" ]]; then
-            echo "ERROR: lifecycle-agent is already installed in ${BUNDLE_NAMESPACE}. Use 'make bundle-reinstall' to replace it."
+            echo "ERROR: found lifecycle-agent resources in ${BUNDLE_NAMESPACE}, from an earlier install or a failed run. Use 'make bundle-reinstall' to replace them."
             exit 1
         elif [[ "${rc}" == "1" ]]; then
             break
@@ -197,6 +197,7 @@ while true; do
         break
     fi
     if ! can_retry "${start}"; then
+        # No cleanup here, so the gather steps can still see the failed install.
         echo "ERROR: operator-sdk run bundle failed after ${attempt} attempt(s) in $((SECONDS - start))s"
         exit 1
     fi
