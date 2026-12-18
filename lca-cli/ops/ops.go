@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +52,9 @@ const (
 	defaultEtcdHealthTimeout = 1 * time.Minute
 	etcdPollInterval         = 1 * time.Second
 	etcdRequestTimeout       = 5 * time.Second
+
+	defaultExtraPartitionTimeout = 30 * time.Second
+	extraPartitionPollInterval   = 1 * time.Second
 )
 
 var podmanRecertArgs = []string{
@@ -122,10 +126,11 @@ type BlockDevice struct {
 }
 
 type ops struct {
-	log                  *logrus.Logger
-	hostCommandsExecutor Execute
-	etcdTimeout          time.Duration
-	localImageStorePath  string
+	log                   *logrus.Logger
+	hostCommandsExecutor  Execute
+	etcdTimeout           time.Duration
+	extraPartitionTimeout time.Duration
+	localImageStorePath   string
 }
 
 // NewOps creates and returns an Ops interface for executing host namespace operations
@@ -846,6 +851,12 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 		o.log.Infof("Converted negative start %s to calculated start sector %s", extraPartitionStart, actualStart)
 	}
 
+	// List the partitions already on the disk, so that only the one sfdisk adds below gets formatted.
+	existing, err := o.listPartitions(installationDisk)
+	if err != nil {
+		return fmt.Errorf("failed to list the partitions of %s: %w", installationDisk, err)
+	}
+
 	// Use sfdisk to create a new partition with the specified start and label
 	// The format is: start,size,type,name
 	// Note: We use printf with %q to safely quote the variables to prevent shell injection
@@ -855,8 +866,7 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 		return fmt.Errorf("failed to create extra partition: %w", err)
 	}
 
-	extraPartitionPath, err := o.RunBashInHostNamespace("lsblk", installationDisk, "--json", "-O", "|", "jq",
-		fmt.Sprintf(".blockdevices[0].children[%d].path", extraPartitionNumber-1), "-r")
+	extraPartitionPath, err := o.waitForExtraPartitionPath(installationDisk, extraPartitionLabel, existing)
 	if err != nil {
 		return fmt.Errorf("failed to get extra partition path: %w", err)
 	}
@@ -864,14 +874,88 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 	var cmds []*CMD
 	cmds = append(cmds, NewCMD("mkfs.xfs", "-f", extraPartitionPath))
 	cmds = append(cmds, o.growRootPartitionCommands(installationDisk)...)
-	cmds = append(cmds, NewCMD("mount",
-		fmt.Sprintf("/dev/disk/by-partlabel/%s", extraPartitionLabel), common.ContainerStoragePath),
+	cmds = append(cmds, NewCMD("mount", extraPartitionPath, common.ContainerStoragePath),
 		NewCMD("restorecon", "-R", common.ContainerStoragePath))
 	if err := o.RunListOfCommands(cmds); err != nil {
 		return fmt.Errorf("failed to grow root partition: %w", err)
 	}
 
 	return nil
+}
+
+type diskPartition struct {
+	Path      string `json:"path"`
+	PartLabel string `json:"partlabel"`
+}
+
+// listPartitions returns the partitions that lsblk reports for the disk.
+func (o *ops) listPartitions(disk string) ([]diskPartition, error) {
+	if _, err := o.RunInHostNamespace("udevadm", "settle", "--timeout=10"); err != nil {
+		o.log.Warnf("udevadm settle failed, listing the partitions anyway: %v", err)
+	}
+	// --list makes lsblk print the disk and its partitions as one flat list.
+	output, err := o.RunInHostNamespace("lsblk", "--json", "--list", "--output", "PATH,PARTLABEL,TYPE", disk)
+	if err != nil {
+		return nil, err
+	}
+	var lsblk struct {
+		BlockDevices []struct {
+			diskPartition
+			Type string `json:"type"`
+		} `json:"blockdevices"`
+	}
+	if err := json.Unmarshal([]byte(output), &lsblk); err != nil {
+		return nil, fmt.Errorf("failed to parse lsblk output %q: %w", output, err)
+	}
+	if len(lsblk.BlockDevices) == 0 {
+		return nil, fmt.Errorf("lsblk listed no devices for %s", disk)
+	}
+	var partitions []diskPartition
+	for _, device := range lsblk.BlockDevices {
+		if device.Type == "part" {
+			partitions = append(partitions, device.diskPartition)
+		}
+	}
+	return partitions, nil
+}
+
+// waitForExtraPartitionPath waits for lsblk to list one partition with the label that is not
+// in existing, and returns its device path.
+func (o *ops) waitForExtraPartitionPath(disk, label string, existing []diskPartition) (string, error) {
+	timeout := o.extraPartitionTimeout
+	if timeout == 0 {
+		timeout = defaultExtraPartitionTimeout
+	}
+
+	var partitionPath, lastResult string
+	err := wait.PollUntilContextTimeout(context.Background(), extraPartitionPollInterval, timeout, true,
+		func(_ context.Context) (bool, error) {
+			partitions, err := o.listPartitions(disk)
+			if err != nil {
+				lastResult = err.Error()
+				return false, nil
+			}
+			lastResult = fmt.Sprintf("%+v", partitions)
+			var created []string
+			for _, partition := range partitions {
+				if partition.PartLabel == label && !slices.ContainsFunc(existing, func(e diskPartition) bool {
+					return e.Path == partition.Path
+				}) {
+					created = append(created, partition.Path)
+				}
+			}
+			if len(created) != 1 {
+				return false, nil
+			}
+			partitionPath = created[0]
+			return true, nil
+		})
+	if err != nil {
+		return "", fmt.Errorf("no single new partition labeled %q showed up on %s within %s, the last lookup returned %s",
+			label, disk, timeout, lastResult)
+	}
+
+	return partitionPath, nil
 }
 
 func (o *ops) SetupContainersFolderCommands() error {
