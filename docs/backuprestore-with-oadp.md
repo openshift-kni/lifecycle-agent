@@ -171,6 +171,16 @@ silently applying the leftover backup.
 
 The remaining sections of this document describe the deprecated `oadpContent` path.
 
+> **Note:** `spec.oadpContent` now shares the same two-place, same-implementation
+> validation contract as `spec.backupContent` described above. Its Velero `Backup` CRs
+> are validated through the same two gated layers (structural validation, then the live
+> backup drill), re-validated at Upgrade pre-pivot, and handled the same way per stage:
+> **non-terminal at Prep** (any finding or API/discovery error requeues Prep rather than
+> failing it) and **terminal at Upgrade pre-pivot** (any finding or error aborts the
+> upgrade without requeuing). The `oadpContent`-specific checks (Backup/Restore pairing,
+> apply-wave, and the apply-label annotation) continue to run in addition to the shared
+> validation.
+
 ## Pre-Requisites
 
 - A S3-compatible object storage must be set up and ensure that it's configured and accessible
@@ -230,6 +240,14 @@ labelSelector:
 > [!IMPORTANT]
 > Please note that to use the `apply-label` annotation for backing up specific resources, the resources listed in the annotation should also be properly included in the spec.
 > Additionally, if the `apply-label` annotation is used in the backup CR, only the resources listed in the annotation will be backed up, regardless of whether other resource types are specified in the spec or not.
+
+LCA validates the `apply-label` annotation against this contract. For every reference it confirms the requested group/version/resource exists and that its discovered scope matches the annotation syntax (a namespace-scoped reference carries a namespace, a cluster-scoped one does not).
+It also requires a namespaced reference's namespace to be listed in `spec.includedNamespaces` and its kind in `spec.includedNamespaceScopedResources`, and a cluster-scoped reference's kind to be listed in `spec.includedClusterScopedResources`.
+A `CustomResourceDefinition` referenced via `apply-label` is exempt from the `spec.includedClusterScopedResources` requirement (as in the ACM `acm-klusterlet` example in the Platform backup and restore CRs section, which references `apiextensions.k8s.io/v1/customresourcedefinitions/klusterlets.operator.open-cluster-management.io` without listing `customresourcedefinitions`); its group/version, scope, and live object existence are still validated.
+The spec resource entries are matched by meaning (bare, singular, Kind-like, short-name, and group-qualified forms are all accepted).
+Once those structural checks pass, LCA also verifies live that every included namespace and every referenced object exists.
+Included kinds that are not referenced by the annotation are reported as warnings (they are unused under `apply-label`), not errors.
+As with `backupContent`, a validation finding or an API/discovery error requeues during `Prep` and fails the `Upgrade` terminally at pre-pivot.
 
 ## Install OADP and configure OADP on target cluster via ZTP GitOps
 

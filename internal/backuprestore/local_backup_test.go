@@ -25,7 +25,9 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -33,6 +35,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // flakyDiscovery wraps a fakeDiscovery so ServerPreferredResources fails with a
@@ -496,4 +501,191 @@ func TestFetchResourcesApplyLabelMissingFails(t *testing.T) {
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "missing-cm")
 	assert.Contains(t, err.Error(), "not found")
+}
+
+// oadpBackupConfigMap builds a ConfigMap carrying a Velero Backup/Restore CR pair, the
+// shape the deprecated spec.oadpContent path consumes.
+func oadpBackupConfigMap(name, namespace, backupYAML, restoreYAML string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Data:       map[string]string{"backup.yaml": backupYAML, "restore.yaml": restoreYAML},
+	}
+}
+
+// newOadpValidationHandler builds a BRHandler wired to a typed client holding the given
+// ConfigMaps, a fake dynamic client holding the given live cluster objects, and a
+// discovery client that knows the core v1 kinds the oadpContent validation tests use.
+func newOadpValidationHandler(t *testing.T, cms []*corev1.ConfigMap, liveObjs ...runtime.Object) *BRHandler {
+	t.Helper()
+	clientObjs := make([]client.Object, 0, len(cms))
+	for _, cm := range cms {
+		clientObjs = append(clientObjs, cm)
+	}
+	c, err := getFakeClientFromObjects(clientObjs...)
+	assert.NoError(t, err)
+	dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(), liveObjs...)
+	return &BRHandler{Client: c, DynamicClient: dc, DiscoveryClient: backupContentDiscovery(), Log: logr.Discard()}
+}
+
+const oadpRestoreYAML = `apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: r1
+spec:
+  backupName: b1
+`
+
+// TestValidateBackupConfigmapsStructuralFindingSkipsDrill verifies that a structural
+// finding from the shared validator (Part 1) prevents the live backup drill (Part 2): an
+// unknown resource kind is reported, and the live declared-namespace check (which would
+// otherwise report the missing namespace) never runs.
+func TestValidateBackupConfigmapsStructuralFindingSkipsDrill(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - app-ns
+  includedNamespaceScopedResources:
+  - widgets
+`
+	// No "app-ns" namespace exists live, so if the drill ran it would also report a
+	// missing-namespace finding.
+	h := newOadpValidationHandler(t, []*corev1.ConfigMap{
+		oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML),
+	})
+
+	err := h.ValidateBackupConfigmaps(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "widgets", "the structural finding for the unknown kind must be reported")
+	assert.NotContains(t, err.Error(), "does not exist",
+		"the live drill must not run while a structural finding is present")
+}
+
+// TestValidateBackupConfigmapsLiveDrillFinding verifies that a structurally valid
+// oadpContent referencing a non-existent namespace yields a live-drill finding (Part 2),
+// returned as a plain, requeueable error at Prep.
+func TestValidateBackupConfigmapsLiveDrillFinding(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - missing-ns
+  includedNamespaceScopedResources:
+  - configmaps
+`
+	h := newOadpValidationHandler(t, []*corev1.ConfigMap{
+		oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML),
+	})
+
+	err := h.ValidateBackupConfigmaps(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	})
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "missing-ns")
+	assert.Contains(t, err.Error(), "does not exist")
+}
+
+// TestValidateBackupConfigmapsReturnsPlainError verifies that at Prep a validation finding
+// is returned as a plain error, not a terminal BRStatusError, so the controller can wrap it
+// as retryable and requeue (parity with ValidateBackupContent).
+func TestValidateBackupConfigmapsReturnsPlainError(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - missing-ns
+  includedNamespaceScopedResources:
+  - configmaps
+`
+	h := newOadpValidationHandler(t, []*corev1.ConfigMap{
+		oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML),
+	})
+
+	err := h.ValidateBackupConfigmaps(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	})
+	assert.Error(t, err)
+	assert.False(t, IsBRFailedValidationError(err), "a Prep finding must be a plain, requeueable error")
+	assert.False(t, IsBRFailedError(err), "a Prep finding must be a plain, requeueable error")
+}
+
+// TestStartBackupFromConfigmapsRevalidationIsTerminal verifies that the same invalid
+// oadpContent re-validated at Upgrade pre-pivot (via StartBackup) is terminal: the shared
+// validator's finding is returned as a BRFailedValidationError, so the upgrade aborts
+// without requeuing.
+func TestStartBackupFromConfigmapsRevalidationIsTerminal(t *testing.T) {
+	backupYAML := `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - missing-ns
+  includedNamespaceScopedResources:
+  - configmaps
+`
+	h := newOadpValidationHandler(t, []*corev1.ConfigMap{
+		oadpBackupConfigMap("backup-cm", "openshift-adp", backupYAML, oadpRestoreYAML),
+	})
+
+	_, err := h.StartBackup(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	}, nil)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedValidationError(err),
+		"a revalidation finding at Upgrade pre-pivot must be terminal, got: %v", err)
+	assert.Contains(t, err.Error(), "missing-ns")
+}
+
+// TestStartBackupFromConfigmapsGetConfigmapsErrorIsTerminal verifies that a non-NotFound
+// error while fetching the referenced backup ConfigMaps at Upgrade pre-pivot is terminal
+// (BRFailedValidationError), so the upgrade aborts instead of requeuing forever — matching
+// the IsNotFound sibling branch and the backupContent path. Any error in the Upgrade stage
+// is terminal.
+func TestStartBackupFromConfigmapsGetConfigmapsErrorIsTerminal(t *testing.T) {
+	cm := oadpBackupConfigMap("backup-cm", "openshift-adp", `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - app-ns
+  includedNamespaceScopedResources:
+  - configmaps
+`, oadpRestoreYAML)
+	c := fake.NewClientBuilder().
+		WithScheme(testscheme).
+		WithObjects(cm).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					// A generic (non-NotFound) API error, e.g. a transient API server failure.
+					return k8serrors.NewInternalError(fmt.Errorf("simulated API server error"))
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	h := &BRHandler{
+		Client:          c,
+		DynamicClient:   dynamicfake.NewSimpleDynamicClient(backupContentDynScheme()),
+		DiscoveryClient: backupContentDiscovery(),
+		Log:             logr.Discard(),
+	}
+
+	_, err := h.StartBackup(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	}, nil)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedValidationError(err),
+		"a non-NotFound GetConfigMaps error at Upgrade pre-pivot must be terminal, got: %v", err)
+	assert.Contains(t, err.Error(), "failed to get backup configmaps")
 }

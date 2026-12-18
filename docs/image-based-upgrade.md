@@ -418,7 +418,7 @@ oc patch imagebasedupgrade upgrade -n openshift-lifecycle-agent --type='json' -p
 The "Prep" stage will:
 
 1. Perform various validation steps on IBU CR. This includes (but not limited to) the following:
-   - If the oadpContent is populated, validate that the specified configmap has been applied and is valid
+   - If the oadpContent (or backupContent) is populated, validate the backup configuration. Validation is non-terminal during Prep (findings/API errors requeue Prep) and terminal at Upgrade pre-pivot; both share one validation (see [backuprestore-with-oadp](backuprestore-with-oadp.md)).
    - If the extraManifests is populated, validate that the specified configmap has been applied and is valid
      - Validation errors from Dry-run such as Invalid and webhook BadRequest types are treated as warnings. This also includes cases where CRDs are missing from the current stateroot and dependent namespace does not exist on the current stateroot but is also not found in the configmaps.
     LCA doesn't block the upgrade due to validation warnings. Instead, it updates the Prep status condition with a warning message and annotates IBU with the annotation `extra-manifest.lca.openshift.io/validation-warning`, providing detailed information about the failures
