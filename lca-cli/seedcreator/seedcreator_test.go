@@ -879,12 +879,19 @@ func TestCreateSeedImage(t *testing.T) {
 	})
 
 	t.Run("fails when backup dir creation fails", func(t *testing.T) {
+		if goruntime.GOOS == "windows" {
+			t.Skip("chmod-based mkdir failure test is unix-specific")
+		}
 		env := newTestEnv(t, newClusterClient())
 		setupServiceFixture(env, "foo.service", "unit")
 		env.mockOps.EXPECT().SystemctlAction(gomock.Any(), gomock.Any()).Return("", nil)
-		blocking := filepath.Join(t.TempDir(), "blocking")
-		writeBlockingPath(t, blocking)
-		env.seedCreator.backupDir = blocking
+		// Point backupDir at a child of a read-only parent so the fresh-attempt
+		// reset's RemoveAll of the (nonexistent) child is a no-op while MkdirAll
+		// still fails. Planting a file at backupDir would be deleted by the reset.
+		readOnlyParent := filepath.Join(t.TempDir(), "read-only")
+		assert.NoError(t, os.MkdirAll(readOnlyParent, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(readOnlyParent, 0o700) })
+		env.seedCreator.backupDir = filepath.Join(readOnlyParent, "backup")
 		err := env.seedCreator.CreateSeedImage()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to backup dir for seed image")
@@ -1016,6 +1023,107 @@ func TestCreateSeedImage(t *testing.T) {
 		err := env.seedCreator.CreateSeedImage()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create and push seed image")
+	})
+
+	t.Run("clears a stale ostree origin from a prior attempt", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient())
+		setupServiceFixture(env, "foo.service", "unit")
+		// A prior attempt reached createAndPushSeedImage and wrote the .origin
+		// backup before being externally killed. Without the fresh-attempt reset,
+		// backupOstreeOrigin would fail because the destination already exists.
+		staleOrigin := filepath.Join(env.backupDir, "ostree-abc123def.origin")
+		assert.NoError(t, os.WriteFile(staleOrigin, []byte("stale"), 0o600))
+		expectCreateSeedImageMocks(env, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
+	})
+
+	t.Run("removes stale backup artifacts from a prior attempt", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient())
+		setupServiceFixture(env, "foo.service", "unit")
+		// An unrelated leftover from a prior attempt must not be merged into the
+		// new seed contents.
+		staleArtifact := filepath.Join(env.backupDir, "stale-artifact")
+		assert.NoError(t, os.WriteFile(staleArtifact, []byte("stale"), 0o600))
+		expectCreateSeedImageMocks(env, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
+		assert.NoFileExists(t, staleArtifact)
+	})
+
+	t.Run("clears stale run-once markers so guarded steps re-run", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient())
+		setupServiceFixture(env, "foo.service", "unit")
+		// Plant stale markers but deliberately do NOT pre-create the outputs
+		// (manifest.json / containers.list), so a reset that failed to clear the
+		// markers would skip gather_cluster_info and leave manifest.json missing.
+		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
+		assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, "gather_cluster_info.done"), nil, 0o600))
+		staleMarker := filepath.Join(env.paths.BackupChecksDir, "stale_step.done")
+		assert.NoError(t, os.WriteFile(staleMarker, nil, 0o600))
+		expectCreateSeedImageMocks(env, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
+		// gather_cluster_info re-ran and regenerated its output despite the stale marker.
+		assert.FileExists(t, filepath.Join(env.backupDir, common.SeedClusterInfoFileName))
+		// The orphan marker from the prior attempt is gone.
+		assert.NoFileExists(t, staleMarker)
+	})
+
+	t.Run("restores crypto before reset when a stale recert marker is present", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubeadmin", Namespace: "kube-system"},
+			Data:       map[string][]byte{"kubeadmin": []byte("$2a$10$hashed-password")},
+		}), func(o *Options) {
+			o.RecertSkipValidation = false
+		})
+		setupServiceFixture(env, "foo.service", "unit")
+		// A prior attempt force-expired the crypto (recert.done present) and its
+		// backed-up certs are still present (BackupCertsDir), i.e. it was killed
+		// before restoring. Option A: restore the original crypto before clearing
+		// attempt-local state, then re-run recert during this attempt.
+		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
+		assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, "recert.done"), nil, 0o600))
+		assert.NoError(t, os.MkdirAll(env.paths.BackupCertsDir, 0o700))
+
+		restore := env.mockOps.EXPECT().RestoreOriginalSeedCrypto(
+			env.seedCreator.recertContainerImage,
+			env.seedCreator.authFile,
+		).Return(nil)
+		expire := env.mockOps.EXPECT().ForceExpireSeedCrypto(
+			env.seedCreator.recertContainerImage,
+			env.seedCreator.authFile,
+			true,
+		).Return(nil)
+		gomock.InOrder(restore, expire)
+		expectCreateSeedImageMocks(env, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
+		// The stale marker was cleared and recert re-ran, recreating recert.done.
+		assert.FileExists(t, filepath.Join(env.paths.BackupChecksDir, "recert.done"))
+	})
+
+	t.Run("does not restore crypto when backup certs are already gone", func(t *testing.T) {
+		env := newTestEnv(t, newClusterClient(&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "kubeadmin", Namespace: "kube-system"},
+			Data:       map[string][]byte{"kubeadmin": []byte("$2a$10$hashed-password")},
+		}), func(o *Options) {
+			o.RecertSkipValidation = false
+		})
+		setupServiceFixture(env, "foo.service", "unit")
+		// recert.done is present but BackupCertsDir was already consumed (e.g. a
+		// prior seedrestoration restored crypto then was killed before clearing the
+		// marker). The reset must not call RestoreOriginalSeedCrypto again - doing so
+		// would fail on the missing certs and block every retry. No
+		// RestoreOriginalSeedCrypto expectation is registered, so gomock fails if it
+		// is called.
+		assert.NoError(t, os.MkdirAll(env.paths.BackupChecksDir, 0o700))
+		assert.NoError(t, os.WriteFile(filepath.Join(env.paths.BackupChecksDir, "recert.done"), nil, 0o600))
+		assert.NoDirExists(t, env.paths.BackupCertsDir)
+		expectCreateSeedImageMocks(env, nil)
+		expectCreateSeedImageRecertMocks(env, true, nil)
+
+		assert.NoError(t, env.seedCreator.CreateSeedImage())
 	})
 }
 
