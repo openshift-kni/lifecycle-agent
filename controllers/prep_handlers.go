@@ -40,6 +40,7 @@ import (
 	configv1 "github.com/openshift/api/config/v1"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/openshift-kni/lifecycle-agent/internal/clusterconfig"
 	"github.com/openshift-kni/lifecycle-agent/internal/common"
 	"github.com/openshift-kni/lifecycle-agent/internal/extramanifest"
 	"github.com/openshift-kni/lifecycle-agent/internal/precache"
@@ -604,6 +605,15 @@ func (r *ImageBasedUpgradeReconciler) handlePrep(ctx context.Context, ibu *ibuv1
 			// Ensure there is a container storage mountpoint, required for shared storage between stateroots for IBU
 			if r.ContainerStorageMountpointTarget == "" {
 				return prepFailDoNotRequeue(r.Log, "container storage mountpoint target not found", ibu)
+			}
+
+			r.Log.Info("Validating LocalVolume configuration")
+			if err := clusterconfig.ValidateLocalVolumeForceWipe(ctx, r.NoncachedClient, r.Log); err != nil {
+				var forceWipeErr *clusterconfig.ForceWipeValidationError
+				if errors.As(err, &forceWipeErr) {
+					return prepFailDoNotRequeue(r.Log, fmt.Sprintf("failed to validate LocalVolume configuration: %s", err.Error()), ibu)
+				}
+				return requeueWithError(fmt.Errorf("failed to validate LocalVolume configuration: %w", err))
 			}
 
 			r.Log.Info("Validating IBU spec")

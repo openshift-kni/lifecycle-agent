@@ -432,6 +432,7 @@ The "Prep" stage will:
        > 📝 Warnings are not enforced, and it is up to the user to decide if it's safe to proceed with  `Upgrade` stage.
      - Other validation errors, such as random chars, missing resource Kind, resource ApiVersion, resource name or the presence of disallowed resource types (such as MachineConfig and operator manifests), will cause the Prep stage to fail and block the upgrade
    - Validate the version of the LCA in the seed image is compatible with the version on the running SNO
+   - If any `LocalVolume` CR has `forceWipeDevicesAndDestroyAllData: true` on a `storageClassDevices` entry, the Prep stage fails. Set it to `false` before proceeding with the upgrade to prevent data loss. Clusters without the Local Storage Operator (LSO) skip this check gracefully.
 2. Check container storage disk usage and perform automatic image cleanup, if usage exceeds a certain threshold.
    - Images that are in-use, or pinned in CRI-O, will not be automatically deleted. Images are selected for deletion starting with dangling images first, then sorted oldest to newest, as determined by the image `Created` timestamp.
    - The default disk usage threshold is 50%. This value can be override by setting an `image-cleanup.lca.openshift.io/disk-usage-threshold-percent` annotation on the IBU CR.
