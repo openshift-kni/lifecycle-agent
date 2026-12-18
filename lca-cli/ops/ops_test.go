@@ -299,3 +299,142 @@ func TestWaitForEtcd_ResponseBodyDrained(t *testing.T) {
 	assert.NoError(t, err)
 	assert.GreaterOrEqual(t, count.Load(), int32(3))
 }
+
+const (
+	testInstallDisk         = "/dev/vda"
+	testExtraPartitionLabel = "var-lib-containers"
+	testExtraPartitionPath  = "/dev/vda5"
+	testLsblkExtraPartition = `lsblk /dev/vda --json -O | jq -r --arg label "var-lib-containers" ` +
+		`'.blockdevices[0].children[]? | select(.partlabel == $label) | .path'`
+)
+
+func expectPartitionsWithLabel(exec *MockExecute, paths string) []any {
+	return []any{
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil),
+		exec.EXPECT().Execute("bash", "-c", testLsblkExtraPartition).Return(paths, nil),
+	}
+}
+
+func expectSfdiskAppend(exec *MockExecute) *gomock.Call {
+	return exec.EXPECT().Execute("bash", "-c",
+		`printf 'start=%s,name=%s\n' "209715200" "var-lib-containers" | sfdisk --append /dev/vda`).Return("", nil)
+}
+
+func expectFormatAndMount(exec *MockExecute) []any {
+	return []any{
+		exec.EXPECT().Execute("mkfs.xfs", "-f", testExtraPartitionPath).Return("", nil),
+		exec.EXPECT().Execute("growpart", testInstallDisk, "4").Return("", nil),
+		exec.EXPECT().Execute("mount", "/dev/disk/by-partlabel/root", "/mnt").Return("", nil),
+		exec.EXPECT().Execute("mount", "/dev/disk/by-partlabel/boot", "/mnt/boot").Return("", nil),
+		exec.EXPECT().Execute("xfs_growfs", "/dev/disk/by-partlabel/root").Return("", nil),
+		exec.EXPECT().Execute("mount", "/dev/disk/by-partlabel/"+testExtraPartitionLabel,
+			common.ContainerStoragePath).Return("", nil),
+		exec.EXPECT().Execute("restorecon", "-R", common.ContainerStoragePath).Return("", nil),
+	}
+}
+
+func TestCreateExtraPartition(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	exec := NewMockExecute(ctrl)
+	o := &ops{log: logrus.New(), hostCommandsExecutor: exec}
+
+	calls := expectPartitionsWithLabel(exec, "")
+	calls = append(calls, expectSfdiskAppend(exec))
+	calls = append(calls, expectPartitionsWithLabel(exec, testExtraPartitionPath)...)
+	gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+	assert.NoError(t, o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5))
+}
+
+func TestCreateExtraPartition_WaitsForPartitionToShowUp(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	exec := NewMockExecute(ctrl)
+	o := &ops{log: logrus.New(), hostCommandsExecutor: exec}
+
+	calls := expectPartitionsWithLabel(exec, "")
+	calls = append(calls,
+		expectSfdiskAppend(exec),
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", fmt.Errorf("settle timed out")),
+		exec.EXPECT().Execute("bash", "-c", testLsblkExtraPartition).Return("", nil),
+	)
+	calls = append(calls, expectPartitionsWithLabel(exec, testExtraPartitionPath)...)
+	gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+	assert.NoError(t, o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5))
+}
+
+func TestCreateExtraPartition_SkipsPartitionThatExistedBefore(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	exec := NewMockExecute(ctrl)
+	o := &ops{log: logrus.New(), hostCommandsExecutor: exec}
+
+	calls := expectPartitionsWithLabel(exec, "/dev/vda6")
+	calls = append(calls, expectSfdiskAppend(exec))
+	calls = append(calls, expectPartitionsWithLabel(exec, "/dev/vda6")...)
+	calls = append(calls, expectPartitionsWithLabel(exec, testExtraPartitionPath+"\n/dev/vda6")...)
+	gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+	assert.NoError(t, o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5))
+}
+
+func TestCreateExtraPartition_FailsWhenPartitionNeverShowsUp(t *testing.T) {
+	for _, lsblkOutput := range []string{"", "null", "/dev/vda5\n/dev/vda6", "lsblk: /dev/vda6 is busy"} {
+		t.Run(fmt.Sprintf("lsblk returns %q", lsblkOutput), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			exec := NewMockExecute(ctrl)
+			o := &ops{log: logrus.New(), hostCommandsExecutor: exec, extraPartitionTimeout: 50 * time.Millisecond}
+
+			calls := expectPartitionsWithLabel(exec, "")
+			gomock.InOrder(append(calls, expectSfdiskAppend(exec))...)
+			exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil).MinTimes(1)
+			exec.EXPECT().Execute("bash", "-c", testLsblkExtraPartition).Return(lsblkOutput, nil).MinTimes(1)
+
+			err := o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `partition "var-lib-containers" of /dev/vda did not show up`)
+			assert.Contains(t, err.Error(), fmt.Sprintf("the lookup returned %q", lsblkOutput))
+		})
+	}
+}
+
+func TestCreateExtraPartition_FailsWhenLookupCommandFails(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	exec := NewMockExecute(ctrl)
+	o := &ops{log: logrus.New(), hostCommandsExecutor: exec}
+
+	calls := expectPartitionsWithLabel(exec, "")
+	calls = append(calls,
+		expectSfdiskAppend(exec),
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil),
+		exec.EXPECT().Execute("bash", "-c", testLsblkExtraPartition).Return("", fmt.Errorf("jq: command not found")),
+	)
+	gomock.InOrder(calls...)
+
+	err := o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "jq: command not found")
+}
+
+func TestCreateExtraPartition_DoesNotAppendWhenFirstLookupFails(t *testing.T) {
+	lsblkFailure := "lsblk: /dev/vda: not a block device"
+	for name, lookup := range map[string]struct {
+		output string
+		err    error
+	}{
+		"jq fails":    {err: fmt.Errorf("jq: command not found")},
+		"lsblk fails": {output: lsblkFailure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			exec := NewMockExecute(ctrl)
+			o := &ops{log: logrus.New(), hostCommandsExecutor: exec}
+
+			exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil)
+			exec.EXPECT().Execute("bash", "-c", testLsblkExtraPartition).Return(lookup.output, lookup.err)
+
+			err := o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `failed to list partitions labeled "var-lib-containers" on /dev/vda`)
+		})
+	}
+}

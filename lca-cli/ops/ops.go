@@ -28,6 +28,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,6 +52,9 @@ const (
 	defaultEtcdHealthTimeout = 1 * time.Minute
 	etcdPollInterval         = 1 * time.Second
 	etcdRequestTimeout       = 5 * time.Second
+
+	defaultExtraPartitionTimeout = 30 * time.Second
+	extraPartitionPollInterval   = 1 * time.Second
 )
 
 var podmanRecertArgs = []string{
@@ -122,10 +126,11 @@ type BlockDevice struct {
 }
 
 type ops struct {
-	log                  *logrus.Logger
-	hostCommandsExecutor Execute
-	etcdTimeout          time.Duration
-	localImageStorePath  string
+	log                   *logrus.Logger
+	hostCommandsExecutor  Execute
+	etcdTimeout           time.Duration
+	extraPartitionTimeout time.Duration
+	localImageStorePath   string
 }
 
 // NewOps creates and returns an Ops interface for executing host namespace operations
@@ -846,6 +851,17 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 		o.log.Infof("Converted negative start %s to calculated start sector %s", extraPartitionStart, actualStart)
 	}
 
+	// A partition kept by coreos-installer can carry the same label and must not be formatted.
+	output, err := o.partitionPathsByLabel(installationDisk, extraPartitionLabel)
+	if err != nil {
+		return fmt.Errorf("failed to list partitions labeled %q on %s: %w", extraPartitionLabel, installationDisk, err)
+	}
+	existingPaths, ok := devicePaths(output)
+	if !ok {
+		return fmt.Errorf("failed to list partitions labeled %q on %s, the lookup returned %q",
+			extraPartitionLabel, installationDisk, output)
+	}
+
 	// Use sfdisk to create a new partition with the specified start and label
 	// The format is: start,size,type,name
 	// Note: We use printf with %q to safely quote the variables to prevent shell injection
@@ -855,8 +871,7 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 		return fmt.Errorf("failed to create extra partition: %w", err)
 	}
 
-	extraPartitionPath, err := o.RunBashInHostNamespace("lsblk", installationDisk, "--json", "-O", "|", "jq",
-		fmt.Sprintf(".blockdevices[0].children[%d].path", extraPartitionNumber-1), "-r")
+	extraPartitionPath, err := o.waitForExtraPartitionPath(installationDisk, extraPartitionLabel, existingPaths)
 	if err != nil {
 		return fmt.Errorf("failed to get extra partition path: %w", err)
 	}
@@ -872,6 +887,71 @@ func (o *ops) CreateExtraPartition(installationDisk, extraPartitionLabel, extraP
 	}
 
 	return nil
+}
+
+// partitionPathsByLabel lists the device paths of the disk's partitions that have the label.
+// The output can hold lsblk's error text instead, so callers check it with devicePaths.
+func (o *ops) partitionPathsByLabel(disk, label string) (string, error) {
+	if _, err := o.RunInHostNamespace("udevadm", "settle", "--timeout=10"); err != nil {
+		o.log.Warnf("udevadm settle failed, listing the partitions anyway: %v", err)
+	}
+	return o.RunBashInHostNamespace("lsblk", disk, "--json", "-O", "|", "jq", "-r",
+		"--arg", "label", fmt.Sprintf("%q", label),
+		"'.blockdevices[0].children[]? | select(.partlabel == $label) | .path'")
+}
+
+// devicePaths splits lookup output into device paths. ok is false if it holds anything else.
+func devicePaths(output string) (paths []string, ok bool) {
+	paths = strings.Fields(output)
+	for _, devicePath := range paths {
+		if !strings.HasPrefix(devicePath, "/dev/") {
+			return nil, false
+		}
+	}
+	return paths, true
+}
+
+// waitForExtraPartitionPath waits for a partition with the given label that is not in
+// existingPaths to show up on the installation disk and returns its device path.
+func (o *ops) waitForExtraPartitionPath(installationDisk, extraPartitionLabel string, existingPaths []string) (string, error) {
+	timeout := o.extraPartitionTimeout
+	if timeout == 0 {
+		timeout = defaultExtraPartitionTimeout
+	}
+
+	var partitionPath, lastOutput string
+	err := wait.PollUntilContextTimeout(context.Background(), extraPartitionPollInterval, timeout, true,
+		func(_ context.Context) (bool, error) {
+			output, err := o.partitionPathsByLabel(installationDisk, extraPartitionLabel)
+			if err != nil {
+				return false, err
+			}
+			lastOutput = output
+			paths, ok := devicePaths(output)
+			if !ok {
+				return false, nil
+			}
+			var created []string
+			for _, devicePath := range paths {
+				if !slices.Contains(existingPaths, devicePath) {
+					created = append(created, devicePath)
+				}
+			}
+			if len(created) != 1 {
+				return false, nil
+			}
+			partitionPath = created[0]
+			return true, nil
+		})
+	if err != nil {
+		if wait.Interrupted(err) {
+			return "", fmt.Errorf("partition %q of %s did not show up within %s, the lookup returned %q",
+				extraPartitionLabel, installationDisk, timeout, lastOutput)
+		}
+		return "", fmt.Errorf("failed to look up partition %q of %s: %w", extraPartitionLabel, installationDisk, err)
+	}
+
+	return partitionPath, nil
 }
 
 func (o *ops) SetupContainersFolderCommands() error {
