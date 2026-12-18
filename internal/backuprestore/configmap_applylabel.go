@@ -77,20 +77,27 @@ func (h *BRHandler) validateApplyLabelBackups(ctx context.Context, specs []Backu
 	}
 
 	// Discover the server's preferred API resources once for the whole validation, the
-	// same way the shared validator does. A full discovery failure (transient or not) is
-	// returned as an error; a partial failure yields failedGroups handled per reference.
-	apiResourceLists, failedGroups, err := h.getServerPreferredResources(ctx)
+	// same way the shared validator does. These drive the semantic (alias) matching of the
+	// Backup spec resource lists; each reference is instead confirmed against its exact
+	// group/version via targeted discovery (resolveApplyLabelRef). A full discovery failure
+	// (transient or not) is returned as an error; a partial failure is tolerated per entry.
+	apiResourceLists, _, err := h.getServerPreferredResources(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	// Part 1: structural validation (discovery only, no object reads). Any finding from
-	// any spec gates Part 2. Warnings are collected regardless.
+	// any spec gates Part 2. Warnings are collected regardless. A discovery/API failure
+	// while confirming a reference's exact group/version is returned as an error for
+	// stage-specific classification.
 	var structural []Finding
 	var warnings []string
 	refsPerSpec := make([][]ObjMetadata, len(applySpecs))
 	for i, spec := range applySpecs {
-		refs, findings, warns := validateApplyLabelStructure(spec, apiResourceLists, failedGroups)
+		refs, findings, warns, err := h.validateApplyLabelStructure(ctx, spec, apiResourceLists)
+		if err != nil {
+			return nil, warnings, err
+		}
 		refsPerSpec[i] = refs
 		structural = append(structural, findings...)
 		warnings = append(warnings, warns...)
@@ -112,24 +119,38 @@ func (h *BRHandler) validateApplyLabelBackups(ctx context.Context, specs []Backu
 }
 
 // validateApplyLabelStructure runs Part 1 for a single apply-label backup: it parses the
-// annotation, and for each reference resolves the exact group/version/resource via
-// discovery, confirms the discovered scope matches the annotation syntax, and confirms
-// the reference is included in the spec (a namespaced reference needs its namespace in
-// spec.includedNamespaces and its kind in spec.includedNamespaceScopedResources; a
-// cluster-scoped reference needs its kind in spec.includedClusterScopedResources).
+// annotation, rejects empty spec.includedNamespaces entries (reusing the backupContent
+// rule), and for each reference confirms its exact group/version/resource is served by the
+// cluster via discovery (exact group and version, case-sensitive resource name), confirms
+// the discovered scope matches the annotation syntax, and confirms the reference is included
+// in the spec (a namespaced reference needs its namespace in spec.includedNamespaces and its
+// kind in spec.includedNamespaceScopedResources; a cluster-scoped reference needs its kind in
+// spec.includedClusterScopedResources).
 //
 // It returns the parsed references (for the Part 2 live check, when Part 1 is clean), the
-// findings, and the warnings (included kinds declared but not referenced by the
-// annotation, which are unused under apply-label).
-func validateApplyLabelStructure(spec *BackupSpec, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) ([]ObjMetadata, []Finding, []string) {
+// findings, the warnings (included kinds declared but not referenced by the annotation, which
+// are unused under apply-label), and an error when discovery itself failed and a reference
+// could not be confirmed (requeue at Prep, terminal at Upgrade pre-pivot).
+func (h *BRHandler) validateApplyLabelStructure(ctx context.Context, spec *BackupSpec, apiResourceLists []*metav1.APIResourceList) ([]ObjMetadata, []Finding, []string, error) {
 	refs, err := getObjsFromApplyLabel(spec.ApplyLabel)
 	if err != nil {
 		// A malformed annotation is a definite misconfiguration (finding), not a
 		// discovery/API error. No per-reference check is possible for this spec.
-		return nil, []Finding{newFinding(spec.Name, applyLabelAnn, err.Error())}, nil
+		return nil, []Finding{newFinding(spec.Name, applyLabelAnn, err.Error())}, nil, nil
 	}
 
 	var findings []Finding
+
+	// Reject empty namespace entries before any live checks, reusing the backupContent
+	// rule (validateNamespaceEntries) so both paths behave consistently: an empty entry is
+	// never a valid namespace and the live drill would otherwise silently drop it.
+	for _, ns := range spec.IncludedNamespaces {
+		if ns == "" {
+			findings = append(findings, newFinding(spec.Name, namespacesResource,
+				"contains an empty namespace entry"))
+		}
+	}
+
 	// referencedGRs collects the canonical GroupResource of every reference that resolved
 	// and scope-matched, so included kinds that are not referenced can be warned as unused.
 	referencedGRs := map[string]bool{}
@@ -138,19 +159,18 @@ func validateApplyLabelStructure(spec *BackupSpec, apiResourceLists []*metav1.AP
 		ref := applyLabelRefString(obj)
 		refNamespaced := obj.Namespace != ""
 
-		gr, discoveredNamespaced, found, err := resolveApplyLabelRef(obj, apiResourceLists, failedGroups)
+		gr, discoveredNamespaced, found, err := h.resolveApplyLabelRef(ctx, obj)
 		if err != nil {
-			// The reference's API group could not be confirmed via discovery. Report it
-			// as a finding, consistent with how the shared validator turns a resolution
-			// failure into a finding (the caller requeues at Prep, terminal at Upgrade).
-			findings = append(findings, newFinding(spec.Name, applyLabelAnn,
-				fmt.Sprintf("cannot resolve apply-label reference %q: %s", ref, err.Error())))
-			continue
+			// The reference's exact group/version could not be confirmed via discovery
+			// (a transient failure after retries, or another API error). Return it for
+			// stage-specific classification: requeue at Prep, terminal at Upgrade.
+			return refs, findings, nil, fmt.Errorf("cannot resolve apply-label reference %q for backup %q: %w", ref, spec.Name, err)
 		}
 		if !found {
 			findings = append(findings, newFinding(spec.Name, applyLabelAnn,
-				fmt.Sprintf("apply-label reference %q: resource %q not found in group %q per cluster API discovery",
-					ref, obj.Resource, obj.Group)))
+				fmt.Sprintf("apply-label reference %q: resource %q is not served at %q per cluster API discovery "+
+					"(the API group/version must be served and the resource name must match case-sensitively)",
+					ref, obj.Resource, schema.GroupVersion{Group: obj.Group, Version: obj.Version}.String())))
 			continue
 		}
 
@@ -193,41 +213,40 @@ func validateApplyLabelStructure(spec *BackupSpec, apiResourceLists []*metav1.AP
 		}
 	}
 
-	return refs, findings, unusedKindWarnings(spec, referencedGRs, apiResourceLists)
+	return refs, findings, unusedKindWarnings(spec, referencedGRs, apiResourceLists), nil
 }
 
-// resolveApplyLabelRef confirms that an apply-label reference's exact group and (plural)
-// resource exist in discovery and returns its canonical GroupResource string and the
-// discovered scope. The resource name is matched exactly (not semantically): the capture
-// path passes it verbatim to the dynamic client, which requires the plural resource name,
-// so a singular/Kind-like form that would resolve for a spec entry must still be rejected
-// for a reference. The annotation's version is not matched because discovery exposes only
-// the preferred version per group; the capture path honors the requested version.
+// resolveApplyLabelRef confirms that an apply-label reference's exact group, version, and
+// (plural) resource are served by the cluster, and returns its canonical GroupResource
+// string and the discovered scope. Unlike the Backup spec resource lists — which are matched
+// semantically (alias-aware) — a reference is matched against discovery for its exact group
+// and version, with a case-sensitive resource-name match: the capture path passes the
+// reference verbatim to the dynamic client (which requires the exact plural resource name at
+// the requested group/version), so an unsupported version or a wrongly cased resource must
+// be reported as an invalid reference before the live object lookup.
 //
-// found is false (with a nil error) when the resource type is genuinely absent from
-// discovery; err is non-nil when the reference's API group failed discovery and so the
-// reference could not be confirmed.
-func resolveApplyLabelRef(obj ObjMetadata, apiResourceLists []*metav1.APIResourceList, failedGroups map[string]bool) (string, bool, bool, error) {
-	for _, list := range apiResourceLists {
-		if list == nil {
-			continue
-		}
-		gv, err := schema.ParseGroupVersion(list.GroupVersion)
-		if err != nil || gv.Group != obj.Group {
-			continue
-		}
-		for _, apiResource := range list.APIResources {
-			if strings.Contains(apiResource.Name, "/") {
-				continue // skip subresources such as "pods/status"
-			}
-			if strings.EqualFold(apiResource.Name, obj.Resource) {
-				gr := schema.GroupResource{Group: obj.Group, Resource: apiResource.Name}.String()
-				return gr, apiResource.Namespaced, true, nil
-			}
-		}
+// found is false (with a nil error) when the group/version is not served or the resource is
+// genuinely absent from it; err is non-nil when discovery itself failed (transient after
+// retries, or another API error) and the reference could not be confirmed.
+func (h *BRHandler) resolveApplyLabelRef(ctx context.Context, obj ObjMetadata) (string, bool, bool, error) {
+	gv := schema.GroupVersion{Group: obj.Group, Version: obj.Version}.String()
+	list, served, err := h.getServerResourcesForGroupVersion(ctx, gv)
+	if err != nil {
+		return "", false, false, err
 	}
-	if failedGroups[obj.Group] {
-		return "", false, false, fmt.Errorf("its API group %q failed discovery", obj.Group)
+	if !served || list == nil {
+		// The exact group/version is not served by the cluster: capture would fail, so the
+		// reference is invalid (e.g. an unsupported or misspelled API version).
+		return "", false, false, nil
+	}
+	for _, apiResource := range list.APIResources {
+		if strings.Contains(apiResource.Name, "/") {
+			continue // skip subresources such as "pods/status"
+		}
+		if apiResource.Name == obj.Resource { // exact, case-sensitive: capture uses it verbatim
+			gr := schema.GroupResource{Group: obj.Group, Resource: apiResource.Name}.String()
+			return gr, apiResource.Namespaced, true, nil
+		}
 	}
 	return "", false, false, nil
 }

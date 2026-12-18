@@ -742,6 +742,40 @@ func (h *BRHandler) getServerPreferredResources(ctx context.Context) ([]*metav1.
 	return lists, failedGroups, nil
 }
 
+// getServerResourcesForGroupVersion returns the API resources the cluster serves at the
+// exact group/version, retrying transient discovery failures with a bounded in-process
+// backoff (the same policy as getServerPreferredResources). Unlike ServerPreferredResources
+// — which exposes only the preferred version per group — this confirms a specific
+// group/version is actually served, so an apply-label reference can be checked against its
+// exact API group and version (the capture path uses the reference verbatim).
+//
+// found is false (with a nil error) when the group/version is genuinely not served (a
+// NotFound discovery response), so the caller can report an unsupported reference as a
+// finding; any other failure (transient after retries, or non-transient) is returned as an
+// error for stage-specific classification (requeue at Prep, terminal at Upgrade pre-pivot).
+func (h *BRHandler) getServerResourcesForGroupVersion(ctx context.Context, groupVersion string) (*metav1.APIResourceList, bool, error) {
+	if h.DiscoveryClient == nil {
+		return nil, false, fmt.Errorf("discovery client is not initialized")
+	}
+
+	var list *metav1.APIResourceList
+	err := retryWithBackoff(ctx, func() error {
+		l, discErr := h.DiscoveryClient.ServerResourcesForGroupVersion(groupVersion)
+		if discErr != nil {
+			return discErr //nolint:wrapcheck
+		}
+		list = l
+		return nil
+	})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to discover resources for %q: %w", groupVersion, err)
+	}
+	return list, true, nil
+}
+
 // getResourceWithRetry performs a dynamic-client Get, retrying transient API errors
 // (server timeout, throttling, service unavailable) with a bounded in-process
 // backoff so a flaky API server does not fail an otherwise valid backup. NotFound

@@ -237,7 +237,7 @@ func TestValidateApplyLabelBackupsStructuralFindings(t *testing.T) {
 				IncludedNamespaceScopedResources: []string{"widgets"},
 			},
 			wantField:   applyLabelAnn,
-			wantMessage: "not found",
+			wantMessage: "is not served",
 		},
 		{
 			name: "malformed annotation",
@@ -264,6 +264,67 @@ func TestValidateApplyLabelBackupsStructuralFindings(t *testing.T) {
 				"the live drill must not run while a structural finding is present")
 		})
 	}
+}
+
+// TestValidateApplyLabelBackupsEmptyNamespaceEntry verifies that an empty string entry in
+// spec.includedNamespaces is rejected during structural validation (reusing the backupContent
+// rule), before any live checks: it is a finding on the "namespaces" field with the shared
+// message, and it gates the live drill (a nil dynamic client proves Part 2 never runs).
+func TestValidateApplyLabelBackupsEmptyNamespaceEntry(t *testing.T) {
+	h := &BRHandler{DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+	spec := BackupSpec{
+		Name:                           "b1",
+		ApplyLabel:                     "rbac.authorization.k8s.io/v1/clusterroles/cr1",
+		IncludedClusterScopedResources: []string{"clusterroles"},
+		IncludedNamespaces:             []string{""}, // empty entry is never valid
+	}
+
+	findings, _, err := h.validateApplyLabelBackups(context.Background(), []BackupSpec{spec})
+	assert.NoError(t, err)
+	assert.Len(t, findings, 1)
+	assert.Equal(t, namespacesResource, findings[0].Field)
+	assert.Contains(t, findings[0].Cause, "contains an empty namespace entry")
+}
+
+// TestValidateApplyLabelBackupsUnsupportedVersion verifies that a reference whose exact
+// API group/version is not served by the cluster is reported as an invalid reference during
+// structural validation (before the live object lookup), because capture uses the version
+// verbatim. A nil dynamic client proves the structural finding gates Part 2.
+func TestValidateApplyLabelBackupsUnsupportedVersion(t *testing.T) {
+	h := &BRHandler{DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+	spec := BackupSpec{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v2/deployments/app-ns/dep1", // only apps/v1 is served
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"deployments"},
+	}
+
+	findings, _, err := h.validateApplyLabelBackups(context.Background(), []BackupSpec{spec})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, findings)
+	assert.Contains(t, findingFields(findings), applyLabelAnn)
+	assert.Contains(t, findingsMessage(findings), "is not served")
+	assert.Contains(t, findingsMessage(findings), "apps/v2")
+}
+
+// TestValidateApplyLabelBackupsCaseSensitiveResource verifies that the reference resource
+// name is matched case-sensitively against discovery (capture passes it verbatim to the
+// dynamic client): a wrongly cased resource is an invalid reference, even though the Backup
+// spec resource lists keep alias (case-insensitive) matching.
+func TestValidateApplyLabelBackupsCaseSensitiveResource(t *testing.T) {
+	h := &BRHandler{DiscoveryClient: applyLabelDiscovery(), Log: logr.Discard()}
+	spec := BackupSpec{
+		Name:                             "b1",
+		ApplyLabel:                       "apps/v1/Deployments/app-ns/dep1", // served name is "deployments"
+		IncludedNamespaces:               []string{"app-ns"},
+		IncludedNamespaceScopedResources: []string{"Deployments"}, // alias match still accepts this in the spec list
+	}
+
+	findings, _, err := h.validateApplyLabelBackups(context.Background(), []BackupSpec{spec})
+	assert.NoError(t, err)
+	assert.NotEmpty(t, findings)
+	assert.Contains(t, findingFields(findings), applyLabelAnn)
+	assert.Contains(t, findingsMessage(findings), "is not served")
 }
 
 // TestValidateApplyLabelBackupsUnusedKindWarning verifies that an included resource kind not
