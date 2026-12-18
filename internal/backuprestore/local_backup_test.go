@@ -36,6 +36,8 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 // flakyDiscovery wraps a fakeDiscovery so ServerPreferredResources fails with a
@@ -641,4 +643,49 @@ spec:
 	assert.True(t, IsBRFailedValidationError(err),
 		"a revalidation finding at Upgrade pre-pivot must be terminal, got: %v", err)
 	assert.Contains(t, err.Error(), "missing-ns")
+}
+
+// TestStartBackupFromConfigmapsGetConfigmapsErrorIsTerminal verifies that a non-NotFound
+// error while fetching the referenced backup ConfigMaps at Upgrade pre-pivot is terminal
+// (BRFailedValidationError), so the upgrade aborts instead of requeuing forever — matching
+// the IsNotFound sibling branch and the backupContent path. Any error in the Upgrade stage
+// is terminal.
+func TestStartBackupFromConfigmapsGetConfigmapsErrorIsTerminal(t *testing.T) {
+	cm := oadpBackupConfigMap("backup-cm", "openshift-adp", `apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: b1
+spec:
+  includedNamespaces:
+  - app-ns
+  includedNamespaceScopedResources:
+  - configmaps
+`, oadpRestoreYAML)
+	c := fake.NewClientBuilder().
+		WithScheme(testscheme).
+		WithObjects(cm).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					// A generic (non-NotFound) API error, e.g. a transient API server failure.
+					return k8serrors.NewInternalError(fmt.Errorf("simulated API server error"))
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	h := &BRHandler{
+		Client:          c,
+		DynamicClient:   dynamicfake.NewSimpleDynamicClient(backupContentDynScheme()),
+		DiscoveryClient: backupContentDiscovery(),
+		Log:             logr.Discard(),
+	}
+
+	_, err := h.StartBackup(context.Background(), []ibuv1.ConfigMapRef{
+		{Name: "backup-cm", Namespace: "openshift-adp"},
+	}, nil)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedValidationError(err),
+		"a non-NotFound GetConfigMaps error at Upgrade pre-pivot must be terminal, got: %v", err)
+	assert.Contains(t, err.Error(), "failed to get backup configmaps")
 }

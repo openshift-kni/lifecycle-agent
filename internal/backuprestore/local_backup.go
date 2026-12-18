@@ -170,7 +170,12 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 			errMsg := fmt.Sprintf("Backup configmap not found: %s", err.Error())
 			return bt, NewBRFailedValidationError("Backup", errMsg)
 		}
-		return bt, fmt.Errorf("failed to get backup configmaps: %w", err)
+		// Upgrade pre-pivot: any error fetching the referenced ConfigMaps is terminal
+		// (no requeue), matching the IsNotFound sibling above and the backupContent path,
+		// so a backup that cannot read its input aborts the upgrade rather than stranding
+		// the node requeuing in the pre-pivot window.
+		return bt, NewBRFailedValidationError("Backup",
+			fmt.Sprintf("failed to get backup configmaps: %s", err.Error()))
 	}
 
 	backupSpecs, err := ExtractBackupSpecsFromConfigmaps(configmaps)
@@ -252,7 +257,10 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 
 	sortedGroups, err := SortBackupSpecsByApplyWave(backupSpecs)
 	if err != nil {
-		return bt, fmt.Errorf("failed to sort backup specs: %w", err)
+		// Terminal at Upgrade pre-pivot, mirroring startBackupFromBackupContent's sort
+		// handling: an unsortable apply-wave is deterministic and will not succeed on retry.
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to sort backup specs: %s", err.Error()))
 	}
 
 	backupDir, err := prepareLocalBackupDir()
