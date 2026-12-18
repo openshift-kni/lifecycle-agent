@@ -243,6 +243,7 @@ labelSelector:
 
 LCA validates the `apply-label` annotation against this contract. For every reference it confirms the requested group/version/resource exists and that its discovered scope matches the annotation syntax (a namespace-scoped reference carries a namespace, a cluster-scoped one does not).
 It also requires a namespaced reference's namespace to be listed in `spec.includedNamespaces` and its kind in `spec.includedNamespaceScopedResources`, and a cluster-scoped reference's kind to be listed in `spec.includedClusterScopedResources`.
+A `CustomResourceDefinition` referenced via `apply-label` is exempt from the `spec.includedClusterScopedResources` requirement (as in the ACM `acm-klusterlet` example in the Platform backup and restore CRs section, which references `apiextensions.k8s.io/v1/customresourcedefinitions/klusterlets.operator.open-cluster-management.io` without listing `customresourcedefinitions`); its group/version, scope, and live object existence are still validated.
 The spec resource entries are matched by meaning (bare, singular, Kind-like, short-name, and group-qualified forms are all accepted).
 Once those structural checks pass, LCA also verifies live that every included namespace and every referenced object exists.
 Included kinds that are not referenced by the annotation are reported as warnings (they are unused under `apply-label`), not errors.

@@ -50,6 +50,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
+// crdGroupResource is the canonical GroupResource of a CustomResourceDefinition.
+// Apply-label references to a CRD are exempt from the includedClusterScopedResources
+// inclusion requirement (see validateApplyLabelStructure).
+var crdGroupResource = schema.GroupResource{Group: "apiextensions.k8s.io", Resource: "customresourcedefinitions"}.String()
+
 // validateApplyLabelBackups validates the apply-label Backup CRs among the given specs
 // (those carrying the lca.openshift.io/apply-label annotation). Type-based specs are
 // ignored here; they are validated by the shared SelectionModel validator.
@@ -175,7 +180,14 @@ func validateApplyLabelStructure(spec *BackupSpec, apiResourceLists []*metav1.AP
 				findings = append(findings, newFinding(spec.Name, "includedNamespaceScopedResources",
 					fmt.Sprintf("apply-label reference %q resource %q is not listed in spec.includedNamespaceScopedResources", ref, obj.Resource)))
 			}
-		} else if !specIncludesGR(spec.IncludedClusterScopedResources, gr, apiResourceLists) {
+		} else if gr != crdGroupResource && !specIncludesGR(spec.IncludedClusterScopedResources, gr, apiResourceLists) {
+			// CustomResourceDefinitions are exempt from the includedClusterScopedResources
+			// requirement. The documented ACM example references a CRD via apply-label
+			// (apiextensions.k8s.io/v1/customresourcedefinitions/klusterlets...) without
+			// listing customresourcedefinitions in the spec: Velero may include the CRD
+			// automatically after backing up a CR instance, and the local backup path
+			// fetches the CRD directly from the annotation. The discovery (API version),
+			// scope-match, and live object-existence checks still apply to CRD references.
 			findings = append(findings, newFinding(spec.Name, "includedClusterScopedResources",
 				fmt.Sprintf("apply-label reference %q resource %q is not listed in spec.includedClusterScopedResources", ref, obj.Resource)))
 		}
