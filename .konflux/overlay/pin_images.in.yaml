@@ -7,5 +7,5 @@
 # Recert
 - key: recert_image
   source: quay.io/edge-infrastructure/recert:v0
-  target: quay.io/redhat-user-workloads/telco-5g-tenant/recert-4-19@sha256:365691b3c73dae851ae8148becf3b9c38ee5970a8a178377fb41bb6c2b6863cd
+  target: quay.io/redhat-user-workloads/telco-5g-tenant/recert-4-19@sha256:141cf0104e4314c5361b6d501d9d8227f725e160b2e411883f86c1875d615c03
 #
