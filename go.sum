@@ -607,8 +607,8 @@ open-cluster-management.io/api v1.4.0 h1:pHcuT0dljNVWqiMmwo7OjJ+CW8lZODBzAFJ5u4c
 open-cluster-management.io/api v1.4.0/go.mod h1:/qLKuMbMS1+MpirTjaw4BoS3INKG8jV3s5J7iju48tg=
 open-cluster-management.io/config-policy-controller v0.21.0 h1:rzSVoVmvyH6Df7wNkUInl0IG7Mh4an2Fce67OhteaaA=
 open-cluster-management.io/config-policy-controller v0.21.0/go.mod h1:zFroBs+4Tgx87YrUnlAbyW8GSLA67Zrmg+T8WSfoztA=
-open-cluster-management.io/governance-policy-propagator v0.20.1 h1:J1yy43xU+U5sey8djnpltXU5GLxQAhNX1JJkDuOthv0=
-open-cluster-management.io/governance-policy-propagator v0.20.1/go.mod h1:RsdTN1UJoF8Hvd4KVktETcu79JKbbkZfOhnrZ9RqjOE=
+open-cluster-management.io/governance-policy-propagator v0.21.0 h1:Zh0oxbd38dRWIX83gWmNiH45/Ix3FWfXg62Tg6rZ/Uo=
+open-cluster-management.io/governance-policy-propagator v0.21.0/go.mod h1:VfEc8+iKdlbc8UeADul132fLcsSQAAo69z8HhoPw2Bc=
 sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.36.0 h1:/YpDJ4vReG7ZmzSpBGxduXgywWkJU9zHubgJG03MT+Y=
 sigs.k8s.io/apiserver-network-proxy/konnectivity-client v0.36.0/go.mod h1:tJo1aepTXyR+8Xs3sUsGBDk4Ub2AM5dPAPKJx0mpm5c=
 sigs.k8s.io/controller-runtime v0.25.3 h1:b4OcZSY/aKHY8JG+rBlQmQ1xLs574+ZBEjv1dtfLd80=
