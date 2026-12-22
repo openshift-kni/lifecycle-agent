@@ -61,14 +61,17 @@
                 ".konflux/**"
             ],
             "matchManagers": [
-                "custom.regex"
+                "custom.regex",
+                "dockerfile"
             ],
             "matchUpdateTypes": [
                 "digest"
             ],
+            "groupName": "container images",
+            "groupSlug": "container-images",
             "platformAutomerge": true,
             "schedule": [
-                "at any time"
+                "on Saturday"
             ]
         },
         {
@@ -84,9 +87,22 @@
             "matchUpdateTypes": [
                 "minor"
             ]
+        },
+        {
+            "description": "Keep every image on the tag its branch uses, so only digests are updated",
+            "matchDatasources": [
+                "docker"
+            ],
+            "matchManagers": [
+                "custom.regex",
+                "dockerfile",
+                "kustomize"
+            ],
+            "allowedVersions": "{{currentVersion}}"
         }
     ],
-    "prConcurrentLimit": 0,
+    "prConcurrentLimit": 10,
+    "prHourlyLimit": 10,
     "pruneBranchAfterAutomerge": true,
     "tekton": {
         "addLabels": [
@@ -101,5 +117,9 @@
             "/\\.yaml$/",
             "/\\.yml$/"
         ]
+    },
+    "vulnerabilityAlerts": {
+        "groupName": "security fixes",
+        "groupSlug": "security-fixes"
     }
 }
