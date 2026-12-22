@@ -1,8 +1,10 @@
 package vars
 
 import (
+	"errors"
 	"os"
 	"regexp"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -17,7 +19,7 @@ var (
 
 	// ClusterType used by the operator to specify the platform it's running on
 	// supported values [kubernetes,openshift]
-	ClusterType string
+	ClusterType consts.ClusterType
 
 	// DevMode controls the developer mode in the operator
 	// developer mode allows the operator to use un-supported network devices
@@ -34,6 +36,7 @@ var (
 	// PlatformsMap contains supported platforms for virtual VF
 	PlatformsMap = map[string]consts.PlatformTypes{
 		"openstack": consts.VirtualOpenStack,
+		"aws":       consts.AWS,
 	}
 
 	// SupportedVfIds list of supported virtual functions IDs
@@ -79,12 +82,19 @@ var (
 
 	// FeatureGates interface to interact with feature gates
 	FeatureGate featuregate.FeatureGate
+
+	// ErrOperationNotSupportedByPlatform is returned when a platform operation is not supported by the platform implementation.
+	ErrOperationNotSupportedByPlatform = errors.New("operation not supported by the platform")
+
+	// UseExternalDrainer controls if SRIOV operator will use an external drainer
+	// for draining nodes or its internal drain controller (default)
+	UseExternalDrainer bool
 )
 
 func init() {
 	Namespace = os.Getenv("NAMESPACE")
 
-	ClusterType = os.Getenv("CLUSTER_TYPE")
+	ClusterType = consts.ClusterType(os.Getenv("CLUSTER_TYPE"))
 
 	DevMode = false
 	mode := os.Getenv("DEV_MODE")
@@ -101,4 +111,15 @@ func init() {
 	ResourcePrefix = os.Getenv("RESOURCE_PREFIX")
 
 	FeatureGate = featuregate.New()
+
+	UseExternalDrainer = os.Getenv("USE_EXTERNAL_DRAINER") == "true"
+}
+
+func GetPlatformType(providerID string) consts.PlatformTypes {
+	for key, pType := range PlatformsMap {
+		if strings.Contains(strings.ToLower(providerID), strings.ToLower(key)) {
+			return pType
+		}
+	}
+	return consts.Baremetal
 }

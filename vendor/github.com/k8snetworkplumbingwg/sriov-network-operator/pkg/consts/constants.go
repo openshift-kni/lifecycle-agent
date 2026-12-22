@@ -1,16 +1,39 @@
 package consts
 
 import (
-	"fmt"
 	"time"
+)
+
+// ContextKey is a custom type for context keys to avoid collisions
+type ContextKey string
+
+const (
+	// LoggerContextKey is the key used to store/retrieve logger from context
+	LoggerContextKey ContextKey = "logger"
 )
 
 type DrainState string
 
-// PlatformTypes
-type PlatformTypes int
+// TLSConfig holds cluster-wide TLS configuration retrieved from the orchestrator or based on the environment variables.
+// Empty string values indicate that the component should use its default configuration.
+type TLSConfig struct {
+	// CipherSuites is a comma-separated list of TLS cipher suites.
+	// If empty, the component should use its default cipher suites.
+	CipherSuites string
+	// MinTLSVersion is the minimum TLS version (e.g., "VersionTLS12", "VersionTLS13").
+	// If empty, the component should use its default minimum version.
+	MinTLSVersion string
+	// CurvePreferences is a comma-separated list of TLS group/curve names
+	// (e.g., "X25519,secp256r1,secp384r1") used during the TLS handshake.
+	// Go treats this as a filter of allowed groups (internal ordering is used).
+	// If empty, the component should use its default curve preferences.
+	CurvePreferences string
+}
 
 const (
+	SriovNetworkOperatorIdentifier     = "sriov-network-operator"
+	SriovNetworkConfigDaemonIdentifier = "sriov-network-config-daemon"
+
 	Chroot = "/host"
 	Host   = "/host"
 
@@ -59,9 +82,6 @@ const (
 	RdmaSubsystemModeShared    = "shared"
 	RdmaSubsystemModeExclusive = "exclusive"
 
-	ClusterTypeOpenshift  = "openshift"
-	ClusterTypeKubernetes = "kubernetes"
-
 	SriovConfBasePath          = "/etc/sriov-operator"
 	PfAppliedConfig            = SriovConfBasePath + "/pci"
 	SriovSwitchDevConfPath     = SriovConfBasePath + "/sriov_config.json"
@@ -75,15 +95,24 @@ const (
 	SriovDevicePluginLabel         = "sriovnetwork.openshift.io/device-plugin"
 	SriovDevicePluginLabelEnabled  = "Enabled"
 	SriovDevicePluginLabelDisabled = "Disabled"
+	// NodeStatePolicyRevisionsAnnotation records a SriovNetworkNodePolicy UID and generation on
+	// a NodeState.
+	NodeStatePolicyRevisionsAnnotation = "sriovnetwork.openshift.io/policy-revisions"
+	// PoolRevisionAnnotation records a SriovNetworkPoolConfig UID and generation on
+	// a NodeState or an offload MachineConfig.
+	PoolRevisionAnnotation = "sriovnetwork.openshift.io/pool-revision"
 
-	NodeDrainAnnotation             = "sriovnetwork.openshift.io/state"
-	NodeStateDrainAnnotation        = "sriovnetwork.openshift.io/desired-state"
-	NodeStateDrainAnnotationCurrent = "sriovnetwork.openshift.io/current-state"
-	DrainIdle                       = "Idle"
-	DrainRequired                   = "Drain_Required"
-	RebootRequired                  = "Reboot_Required"
-	Draining                        = "Draining"
-	DrainComplete                   = "DrainComplete"
+	NodeDrainAnnotation                = "sriovnetwork.openshift.io/state"
+	NodeStateDrainAnnotation           = "sriovnetwork.openshift.io/desired-state"
+	NodeStateDrainAnnotationCurrent    = "sriovnetwork.openshift.io/current-state"
+	NodeStateExternalDrainerAnnotation = "sriovnetwork.openshift.io/use-external-drainer"
+	DesiredMachineConfigAnnotation     = "machineconfiguration.openshift.io/desiredConfig"
+	DrainIdle                          = "Idle"
+	DrainRequired                      = "Drain_Required"
+	RebootRequired                     = "Reboot_Required"
+	MaxRebootsPerGeneration            = 5
+	Draining                           = "Draining"
+	DrainComplete                      = "DrainComplete"
 
 	SyncStatusSucceeded  = "Succeeded"
 	SyncStatusFailed     = "Failed"
@@ -94,8 +123,15 @@ const (
 	DrainEvicted = "Evicted"
 	DrainEvict   = "evict"
 
+	PhasePre  = "pre"
+	PhasePost = "post"
+
 	MCPPauseAnnotationState = "sriovnetwork.openshift.io/state"
 	MCPPauseAnnotationTime  = "sriovnetwork.openshift.io/time"
+
+	OwnerRefAnnotation = "sriovnetwork.openshift.io/owner-ref"
+
+	DevicePluginWaitConfigAnnotation = "sriovnetwork.openshift.io/device-plugin-wait-config"
 
 	// NodeStateKeepUntilAnnotation contains name of the "keep until time" annotation for SriovNetworkNodeState object.
 	// The "keep until time" specifies the earliest time at which the state object can be removed
@@ -151,6 +187,7 @@ const (
 	SriovSystemdResultPath        = SriovConfBasePath + "/sriov-interface-result.yaml"
 	SriovSystemdSupportedNicPath  = SriovConfBasePath + "/sriov-supported-nics-ids.yaml"
 	SriovSystemdServiceBinaryPath = "/var/lib/sriov/sriov-network-config-daemon"
+	SriovRebootTrackerFilePath    = "/var/lib/sriov/reboot-tracker.yaml"
 
 	SriovServiceBasePath        = "/etc/systemd/system"
 	SriovServicePath            = SriovServiceBasePath + "/sriov-config.service"
@@ -170,27 +207,12 @@ const (
 	// ManageSoftwareBridgesFeatureGate: enables management of software bridges by the operator
 	ManageSoftwareBridgesFeatureGate = "manageSoftwareBridges"
 
+	// BlockDevicePluginUntilConfiguredFeatureGate: blocks the device plugin until the configuration is applied
+	BlockDevicePluginUntilConfiguredFeatureGate = "blockDevicePluginUntilConfigured"
+
 	// MellanoxFirmwareResetFeatureGate: enables the firmware reset via mstfwreset before a reboot
 	MellanoxFirmwareResetFeatureGate = "mellanoxFirmwareReset"
 
 	// The path to the file on the host filesystem that contains the IB GUID distribution for IB VFs
 	InfinibandGUIDConfigFilePath = SriovConfBasePath + "/infiniband/guids"
 )
-
-const (
-	// Baremetal platform
-	Baremetal PlatformTypes = iota
-	// VirtualOpenStack platform
-	VirtualOpenStack
-)
-
-func (e PlatformTypes) String() string {
-	switch e {
-	case Baremetal:
-		return "Baremetal"
-	case VirtualOpenStack:
-		return "Virtual/Openstack"
-	default:
-		return fmt.Sprintf("%d", int(e))
-	}
-}
