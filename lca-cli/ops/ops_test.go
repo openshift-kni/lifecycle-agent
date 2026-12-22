@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -298,4 +299,179 @@ func TestWaitForEtcd_ResponseBodyDrained(t *testing.T) {
 	err := o.waitForEtcd(srv.URL)
 	assert.NoError(t, err)
 	assert.GreaterOrEqual(t, count.Load(), int32(3))
+}
+
+const (
+	testInstallDisk         = "/dev/vda"
+	testExtraPartitionLabel = "var-lib-containers"
+	testExtraPartitionPath  = "/dev/vda5"
+)
+
+type testPartition struct{ path, label string }
+
+var (
+	testRootPartition  = testPartition{"/dev/vda4", "root"}
+	testExtraPartition = testPartition{testExtraPartitionPath, testExtraPartitionLabel}
+)
+
+func lsblkJSON(partitions ...testPartition) string {
+	devices := []string{`{"path":"/dev/vda","partlabel":null,"type":"disk"}`}
+	for _, p := range partitions {
+		label := "null"
+		if p.label != "" {
+			label = fmt.Sprintf("%q", p.label)
+		}
+		devices = append(devices, fmt.Sprintf(`{"path":%q,"partlabel":%s,"type":"part"}`, p.path, label))
+	}
+	return fmt.Sprintf(`{"blockdevices":[%s]}`, strings.Join(devices, ","))
+}
+
+func expectLsblk(exec *MockExecute) *gomock.Call {
+	return exec.EXPECT().Execute("lsblk", "--json", "--list", "--output", "PATH,PARTLABEL,TYPE", testInstallDisk)
+}
+
+func expectListPartitions(exec *MockExecute, partitions ...testPartition) []any {
+	return []any{
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil),
+		expectLsblk(exec).Return(lsblkJSON(partitions...), nil),
+	}
+}
+
+func expectSfdiskAppend(exec *MockExecute) *gomock.Call {
+	return exec.EXPECT().Execute("bash", "-c",
+		`printf 'start=%s,name=%s\n' "209715200" "var-lib-containers" | sfdisk --append /dev/vda`).Return("", nil)
+}
+
+func expectFormatAndMount(exec *MockExecute) []any {
+	return []any{
+		exec.EXPECT().Execute("mkfs.xfs", "-f", testExtraPartitionPath).Return("", nil),
+		exec.EXPECT().Execute("growpart", testInstallDisk, "4").Return("", nil),
+		exec.EXPECT().Execute("mount", "/dev/disk/by-partlabel/root", "/mnt").Return("", nil),
+		exec.EXPECT().Execute("mount", "/dev/disk/by-partlabel/boot", "/mnt/boot").Return("", nil),
+		exec.EXPECT().Execute("xfs_growfs", "/dev/disk/by-partlabel/root").Return("", nil),
+		exec.EXPECT().Execute("mount", testExtraPartitionPath, common.ContainerStoragePath).Return("", nil),
+		exec.EXPECT().Execute("restorecon", "-R", common.ContainerStoragePath).Return("", nil),
+	}
+}
+
+func newExtraPartitionTest(t *testing.T) (*ops, *MockExecute) {
+	exec := NewMockExecute(gomock.NewController(t))
+	return &ops{log: logrus.New(), hostCommandsExecutor: exec, extraPartitionTimeout: 50 * time.Millisecond}, exec
+}
+
+func createTestExtraPartition(o *ops) error {
+	return o.CreateExtraPartition(testInstallDisk, testExtraPartitionLabel, "209715200", 5)
+}
+
+func TestCreateExtraPartition(t *testing.T) {
+	o, exec := newExtraPartitionTest(t)
+
+	calls := expectListPartitions(exec, testRootPartition)
+	calls = append(calls, expectSfdiskAppend(exec))
+	calls = append(calls, expectListPartitions(exec, testRootPartition, testExtraPartition)...)
+	gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+	assert.NoError(t, createTestExtraPartition(o))
+}
+
+func TestCreateExtraPartition_WaitsForPartitionToShowUp(t *testing.T) {
+	o, exec := newExtraPartitionTest(t)
+	o.extraPartitionTimeout = 0
+
+	calls := expectListPartitions(exec, testRootPartition)
+	calls = append(calls,
+		expectSfdiskAppend(exec),
+		// Not listed yet, and udevadm settle failing does not stop the lookup.
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", fmt.Errorf("settle timed out")),
+		expectLsblk(exec).Return(lsblkJSON(testRootPartition), nil),
+	)
+	// Listed, but its label is not known yet.
+	calls = append(calls, expectListPartitions(exec, testRootPartition, testPartition{path: testExtraPartitionPath})...)
+	// lsblk failing after the append is retried.
+	calls = append(calls,
+		exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil),
+		expectLsblk(exec).Return("", fmt.Errorf("lsblk: /dev/vda: not a block device")),
+	)
+	calls = append(calls, expectListPartitions(exec, testRootPartition, testExtraPartition)...)
+	gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+	assert.NoError(t, createTestExtraPartition(o))
+}
+
+func TestCreateExtraPartition_SkipsPartitionThatExistedBefore(t *testing.T) {
+	kept := testPartition{"/dev/vda6", testExtraPartitionLabel}
+	for name, keptBefore := range map[string]testPartition{
+		"label listed before the append":     kept,
+		"label not listed before the append": {path: kept.path},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, exec := newExtraPartitionTest(t)
+			o.extraPartitionTimeout = 0
+
+			calls := expectListPartitions(exec, testRootPartition, keptBefore)
+			calls = append(calls, expectSfdiskAppend(exec))
+			calls = append(calls, expectListPartitions(exec, testRootPartition, kept)...)
+			calls = append(calls, expectListPartitions(exec, testRootPartition, testExtraPartition, kept)...)
+			gomock.InOrder(append(calls, expectFormatAndMount(exec)...)...)
+
+			assert.NoError(t, createTestExtraPartition(o))
+		})
+	}
+}
+
+func TestCreateExtraPartition_FailsWhenPartitionNeverShowsUp(t *testing.T) {
+	for name, lsblk := range map[string]struct {
+		output  string
+		err     error
+		message string
+	}{
+		"not listed": {output: lsblkJSON(testRootPartition), message: "returned [{Path:/dev/vda4 PartLabel:root}]"},
+		"listed with no label": {
+			output:  lsblkJSON(testRootPartition, testPartition{path: testExtraPartitionPath}),
+			message: "{Path:/dev/vda5 PartLabel:}",
+		},
+		"two new partitions with the label": {
+			output:  lsblkJSON(testExtraPartition, testPartition{"/dev/vda6", testExtraPartitionLabel}),
+			message: "{Path:/dev/vda6 PartLabel:var-lib-containers}",
+		},
+		"lsblk fails":           {err: fmt.Errorf("lsblk: /dev/vda: not a block device"), message: "not a block device"},
+		"lsblk output not JSON": {output: "lsblk: /dev/vda5 is busy", message: "failed to parse lsblk output"},
+		"lsblk lists no device": {output: `{"blockdevices":[]}`, message: "lsblk listed no devices for /dev/vda"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, exec := newExtraPartitionTest(t)
+
+			calls := expectListPartitions(exec, testRootPartition)
+			gomock.InOrder(append(calls, expectSfdiskAppend(exec))...)
+			exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil).MinTimes(1)
+			expectLsblk(exec).Return(lsblk.output, lsblk.err).MinTimes(1)
+
+			err := createTestExtraPartition(o)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), `no single new partition labeled "var-lib-containers" showed up on /dev/vda`)
+			assert.Contains(t, err.Error(), lsblk.message)
+		})
+	}
+}
+
+func TestCreateExtraPartition_DoesNotAppendWhenFirstLookupFails(t *testing.T) {
+	for name, lsblk := range map[string]struct {
+		output string
+		err    error
+	}{
+		"lsblk fails":           {err: fmt.Errorf("lsblk: /dev/vda: not a block device")},
+		"lsblk output not JSON": {output: "lsblk: /dev/vda: not a block device"},
+		"lsblk lists no device": {output: `{"blockdevices":[]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, exec := newExtraPartitionTest(t)
+
+			exec.EXPECT().Execute("udevadm", "settle", "--timeout=10").Return("", nil)
+			expectLsblk(exec).Return(lsblk.output, lsblk.err)
+
+			err := createTestExtraPartition(o)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "failed to list the partitions of /dev/vda")
+		})
+	}
 }
