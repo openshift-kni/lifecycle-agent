@@ -926,3 +926,77 @@ func TestRestorePVsReclaimPolicySkipsPVChangedBetweenListAndGet(t *testing.T) {
 	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, pv.Spec.PersistentVolumeReclaimPolicy)
 	assert.Equal(t, "true", pv.GetAnnotations()[updatedReclaimPolicyAnnotation])
 }
+
+// TestPatchPVsReclaimPolicyListTransientRetrySucceeds verifies that a transient API failure on
+// the initial PV List (e.g. service unavailable) that succeeds within the bounded
+// retry/backoff does not fail the patch (see listPVsWithRetry).
+func TestPatchPVsReclaimPolicyListTransientRetrySucceeds(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	var lists int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lists++
+				if lists == 1 {
+					return k8serrors.NewServiceUnavailable("apiserver temporarily unavailable")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, lists, "a transient List failure must be retried then succeed")
+	assert.Equal(t, corev1.PersistentVolumeReclaimRetain, getPV(t, c, "pv1").Spec.PersistentVolumeReclaimPolicy)
+}
+
+// TestPatchPVsReclaimPolicyListPersistentFailureIsTerminal verifies that a List failure that
+// persists past the bounded transient retries fails the patch terminally (every error aborts
+// the upgrade at pre-pivot).
+func TestPatchPVsReclaimPolicyListPersistentFailureIsTerminal(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimDelete, false)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				return k8serrors.NewServiceUnavailable("apiserver unavailable")
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.PatchPVsReclaimPolicy(context.Background())
+	assert.Error(t, err, "a List failure persisting past the retries must be terminal")
+	assert.Contains(t, err.Error(), "failed to list PersistentVolumes")
+}
+
+// TestRestorePVsReclaimPolicyListTransientRetrySucceeds verifies the restore path hardens its
+// initial PV List the same way as the patch path: a transient API failure that succeeds within
+// the bounded retry/backoff does not fail the restore.
+func TestRestorePVsReclaimPolicyListTransientRetrySucceeds(t *testing.T) {
+	withFastTransientBackoff(t)
+
+	var lists int
+	c := fake.NewClientBuilder().WithScheme(testscheme).
+		WithObjects(lvmsPV("pv1", corev1.PersistentVolumeReclaimRetain, true)).
+		WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				lists++
+				if lists == 1 {
+					return k8serrors.NewServiceUnavailable("apiserver temporarily unavailable")
+				}
+				return cl.List(ctx, list, opts...)
+			},
+		}).Build()
+	h := &BRHandler{Client: c, Log: logr.Discard()}
+
+	err := h.RestorePVsReclaimPolicy(context.Background())
+	assert.NoError(t, err)
+	assert.Equal(t, 2, lists, "a transient List failure must be retried then succeed")
+	pv := getPV(t, c, "pv1")
+	assert.Equal(t, corev1.PersistentVolumeReclaimDelete, pv.Spec.PersistentVolumeReclaimPolicy)
+	assert.NotContains(t, pv.GetAnnotations(), updatedReclaimPolicyAnnotation)
+}

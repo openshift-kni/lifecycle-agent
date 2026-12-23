@@ -35,7 +35,8 @@ const reclaimPolicyUpdatedValue = "true"
 // PatchPVsReclaimPolicy - when LVMS is configured, we need to patch PVs with Retain as
 // the persistentVolumeReclaimPolicy to prevent data loss during upgrade.
 //
-// Each PV update is hardened against short-lived failures (see updatePVReclaimPolicyWithRetry):
+// The initial PV List is hardened against transient API failures (see listPVsWithRetry), and
+// each PV update is hardened against short-lived failures (see updatePVReclaimPolicyWithRetry):
 // an update conflict is retried after re-reading the PV, and a transient API failure is
 // retried with a bounded backoff. Only a failure that persists after both retry layers is
 // terminal. This runs at Upgrade pre-pivot where every error aborts the upgrade, so a single
@@ -49,8 +50,8 @@ const reclaimPolicyUpdatedValue = "true"
 // counted) is still reverted. A cleanup failure is surfaced alongside — never replacing —
 // the original patch failure.
 func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
-	pvList := &corev1.PersistentVolumeList{}
-	if err := h.List(ctx, pvList); err != nil {
+	pvList, err := h.listPVsWithRetry(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to list PersistentVolumes: %w", err)
 	}
 
@@ -130,8 +131,8 @@ func (h *BRHandler) PatchPVsReclaimPolicy(ctx context.Context) error {
 // transient API failures are retried with a bounded backoff, so the recovery path and the
 // Idle-cleanup path are equally resilient to short-lived failures.
 func (h *BRHandler) RestorePVsReclaimPolicy(ctx context.Context) error {
-	pvList := &corev1.PersistentVolumeList{}
-	if err := h.List(ctx, pvList); err != nil {
+	pvList, err := h.listPVsWithRetry(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to list PersistentVolumes: %w", err)
 	}
 
@@ -209,4 +210,28 @@ func (h *BRHandler) updatePVReclaimPolicyWithRetry(ctx context.Context, name str
 		return false, err
 	}
 	return updated, nil
+}
+
+// listPVsWithRetry lists all PersistentVolumes, retrying transient API errors (server
+// timeout, throttling, service unavailable) with a bounded in-process backoff — the same
+// policy that hardens the per-PV updates (see updatePVReclaimPolicyWithRetry) and the
+// backup/restore paths. This runs at Upgrade pre-pivot (patch) and Idle/recovery cleanup
+// (restore), where a single momentarily unavailable API server must not fail an otherwise
+// recoverable operation. Only a failure that persists after the retries is returned; the
+// list is re-read from scratch on every attempt so a partially populated result from a
+// failed attempt is never returned.
+func (h *BRHandler) listPVsWithRetry(ctx context.Context) (*corev1.PersistentVolumeList, error) {
+	var pvList *corev1.PersistentVolumeList
+	err := retryWithBackoff(ctx, func() error {
+		list := &corev1.PersistentVolumeList{}
+		if err := h.List(ctx, list); err != nil {
+			return err //nolint:wrapcheck
+		}
+		pvList = list
+		return nil
+	})
+	if err != nil {
+		return nil, err //nolint:wrapcheck
+	}
+	return pvList, nil
 }
