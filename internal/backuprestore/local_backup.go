@@ -40,39 +40,54 @@ import (
 	k8syaml "sigs.k8s.io/yaml"
 )
 
+// ValidateBackupConfigmaps validates the deprecated spec.oadpContent during Prep
+// (read-only). It parses the Velero Backup/Restore CRs out of the referenced ConfigMaps,
+// runs the oadp-specific structural checks (parsing, backup/restore pairing, apply-wave/
+// label and spec rules), and then runs the shared two-layer validator
+// (ValidateBackupSelection) over the type-based selections, mirroring ValidateBackupContent.
+//
+// At Prep validation is non-terminal: every error — a parsing or structural error, a
+// discovery/API failure, or a validation finding — is returned as a plain error so the
+// controller wraps it as retryable and Prep requeues rather than failing. oadpContent is
+// re-validated terminally at Upgrade pre-pivot (startBackupFromConfigmaps), so a
+// misconfiguration can still be corrected before the upgrade window.
+//
+// The oadp-specific structural checks run first and return early on failure, so a
+// structural problem (oadp-specific, or SelectionModel Part 1) prevents the live backup
+// drill: Part 1 (structural) gates Part 2 (live drill) inside ValidateBackupSelection.
 func (h *BRHandler) ValidateBackupConfigmaps(ctx context.Context, content []ibuv1.ConfigMapRef) error {
 	configmaps, err := common.GetConfigMaps(ctx, h.Client, content)
 	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			errMsg := fmt.Sprintf("Backup configmap not found, error: %s. Please create the configmap.", err.Error())
 			h.Log.Error(nil, errMsg)
-			return NewBRFailedValidationError("Backup", errMsg)
+			return errors.New(errMsg)
 		}
 		return fmt.Errorf("failed to get backup configmaps: %w", err)
 	}
 
 	backupSpecs, err := ExtractBackupSpecsFromConfigmaps(configmaps)
 	if err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("failed to extract backup specs: %w", err)
 	}
 
 	// Parse the Restore docs to surface malformed configuration early and to
 	// validate the Restore apply-wave annotation during Prep.
 	restoreSpecs, err := ExtractRestoreSpecsFromConfigmaps(configmaps)
 	if err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("failed to extract restore specs: %w", err)
 	}
 
 	if err := ValidateBackupRestorePairing(configmaps); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid backup/restore pairing: %w", err)
 	}
 
 	if err := ValidateBackupSpecs(backupSpecs); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid backup spec: %w", err)
 	}
 
 	if err := ValidateRestoreSpecs(restoreSpecs); err != nil {
-		return NewBRFailedValidationError("Backup", err.Error())
+		return fmt.Errorf("invalid restore spec: %w", err)
 	}
 
 	if len(backupSpecs) == 0 {
@@ -80,9 +95,44 @@ func (h *BRHandler) ValidateBackupConfigmaps(ctx context.Context, content []ibuv
 		return nil
 	}
 
-	for _, spec := range backupSpecs {
-		if _, err := getObjsFromApplyLabel(spec.ApplyLabel); err != nil {
-			return NewBRFailedValidationError("Backup", err.Error())
+	// Validate the apply-label backups with the OADP-specific apply-label validator
+	// (apply-label backups are excluded from the shared selection-model validator below:
+	// apply-label overrides type-based capture). Warnings are informational and only
+	// logged; a finding or error is returned as a plain error so Prep requeues, exactly
+	// like the type-based path.
+	alFindings, alWarnings, err := h.validateApplyLabelBackups(ctx, backupSpecs)
+	for _, w := range alWarnings {
+		h.Log.Info("oadpContent apply-label validation warning", "warning", w)
+	}
+	if err != nil {
+		if len(alFindings) > 0 {
+			h.Log.Info("oadpContent apply-label validation findings", "findings", findingStrings(alFindings))
+		}
+		return fmt.Errorf("failed to validate oadpContent apply-label backups: %w", err)
+	}
+	if len(alFindings) > 0 {
+		h.Log.Info("oadpContent apply-label validation failed", "findings", findingStrings(alFindings))
+		return fmt.Errorf("oadpContent apply-label validation failed: %s", findingsMessage(alFindings))
+	}
+
+	// Run the shared two-layer validator over the type-based selections (apply-label
+	// backups are excluded: they are scoped to the annotated objects validated above, not
+	// the type lists). The validator error and the findings are each checked right after
+	// the call and returned as plain errors (requeue at Prep), exactly like
+	// ValidateBackupContent; the full finding set is logged before the summarised message
+	// is returned.
+	models := backupSpecsToSelectionModels(backupSpecs)
+	if len(models) > 0 {
+		findings, err := h.ValidateBackupSelection(ctx, models)
+		if err != nil {
+			if len(findings) > 0 {
+				h.Log.Info("oadpContent validation findings", "findings", findingStrings(findings))
+			}
+			return fmt.Errorf("failed to validate oadpContent: %w", err)
+		}
+		if len(findings) > 0 {
+			h.Log.Info("oadpContent validation failed", "findings", findingStrings(findings))
+			return fmt.Errorf("oadpContent validation failed: %s", findingsMessage(findings))
 		}
 	}
 
@@ -120,7 +170,12 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 			errMsg := fmt.Sprintf("Backup configmap not found: %s", err.Error())
 			return bt, NewBRFailedValidationError("Backup", errMsg)
 		}
-		return bt, fmt.Errorf("failed to get backup configmaps: %w", err)
+		// Upgrade pre-pivot: any error fetching the referenced ConfigMaps is terminal
+		// (no requeue), matching the IsNotFound sibling above and the backupContent path,
+		// so a backup that cannot read its input aborts the upgrade rather than stranding
+		// the node requeuing in the pre-pivot window.
+		return bt, NewBRFailedValidationError("Backup",
+			fmt.Sprintf("failed to get backup configmaps: %s", err.Error()))
 	}
 
 	backupSpecs, err := ExtractBackupSpecsFromConfigmaps(configmaps)
@@ -152,9 +207,60 @@ func (h *BRHandler) startBackupFromConfigmaps(ctx context.Context, content []ibu
 		return bt, nil
 	}
 
+	// Re-validate the apply-label backups with the OADP-specific apply-label validator
+	// before capture. At Upgrade pre-pivot every finding/error is terminal (no requeue):
+	// the referenced objects can change between Prep and pre-pivot, so a reference that is
+	// no longer valid aborts the upgrade rather than stranding the node in the pre-pivot
+	// window. Warnings are only logged. The capture below (fetchResources) stays
+	// fail-closed as defence in depth.
+	alFindings, alWarnings, err := h.validateApplyLabelBackups(ctx, backupSpecs)
+	for _, w := range alWarnings {
+		h.Log.Info("oadpContent apply-label validation warning at pre-pivot", "warning", w)
+	}
+	if err != nil {
+		if len(alFindings) > 0 {
+			h.Log.Info("oadpContent apply-label validation findings at pre-pivot", "findings", findingStrings(alFindings))
+		}
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to validate oadpContent apply-label backups at pre-pivot: %s", err.Error()))
+	}
+	if len(alFindings) > 0 {
+		h.Log.Info("oadpContent apply-label validation failed at pre-pivot", "findings", findingStrings(alFindings))
+		return bt, NewBRFailedValidationError("Backup", findingsMessage(alFindings))
+	}
+
+	// Re-validate the parsed oadpContent with the same two-layer validator used at Prep
+	// (ValidateBackupSelection) before capture: the referenced ConfigMaps and the objects
+	// they select can change between Prep and pre-pivot, so changes made after Prep are
+	// detected before pivot. At Upgrade pre-pivot every error is terminal — a
+	// discovery/API error (transient or not) and every finding abort the upgrade (no
+	// requeue, original stateroot stays active) rather than requeue PrePivot indefinitely
+	// and strand the node in the pre-pivot window. This mirrors startBackupFromBackupContent;
+	// the capture below stays fail-closed as defence in depth. Apply-label backups are
+	// excluded (scoped to the annotated objects, whose existence is enforced fail-closed by
+	// fetchResources during the capture below).
+	models := backupSpecsToSelectionModels(backupSpecs)
+	if len(models) > 0 {
+		findings, err := h.ValidateBackupSelection(ctx, models)
+		if err != nil {
+			if len(findings) > 0 {
+				h.Log.Info("oadpContent validation findings at pre-pivot", "findings", findingStrings(findings))
+			}
+			return bt, NewBRFailedError("Backup",
+				fmt.Sprintf("failed to validate oadpContent at pre-pivot: %s", err.Error()))
+		}
+		if len(findings) > 0 {
+			h.Log.Info("oadpContent validation failed at pre-pivot", "findings", findingStrings(findings))
+			return bt, NewBRFailedValidationError("Backup", findingsMessage(findings))
+		}
+	}
+
 	sortedGroups, err := SortBackupSpecsByApplyWave(backupSpecs)
 	if err != nil {
-		return bt, fmt.Errorf("failed to sort backup specs: %w", err)
+		// Terminal at Upgrade pre-pivot, mirroring startBackupFromBackupContent's sort
+		// handling: an unsortable apply-wave is deterministic and will not succeed on retry.
+		return bt, NewBRFailedError("Backup",
+			fmt.Sprintf("failed to sort backup specs: %s", err.Error()))
 	}
 
 	backupDir, err := prepareLocalBackupDir()
@@ -634,6 +740,40 @@ func (h *BRHandler) getServerPreferredResources(ctx context.Context) ([]*metav1.
 		return nil, nil, fmt.Errorf("failed to discover server preferred resources: %w", err)
 	}
 	return lists, failedGroups, nil
+}
+
+// getServerResourcesForGroupVersion returns the API resources the cluster serves at the
+// exact group/version, retrying transient discovery failures with a bounded in-process
+// backoff (the same policy as getServerPreferredResources). Unlike ServerPreferredResources
+// — which exposes only the preferred version per group — this confirms a specific
+// group/version is actually served, so an apply-label reference can be checked against its
+// exact API group and version (the capture path uses the reference verbatim).
+//
+// found is false (with a nil error) when the group/version is genuinely not served (a
+// NotFound discovery response), so the caller can report an unsupported reference as a
+// finding; any other failure (transient after retries, or non-transient) is returned as an
+// error for stage-specific classification (requeue at Prep, terminal at Upgrade pre-pivot).
+func (h *BRHandler) getServerResourcesForGroupVersion(ctx context.Context, groupVersion string) (*metav1.APIResourceList, bool, error) {
+	if h.DiscoveryClient == nil {
+		return nil, false, fmt.Errorf("discovery client is not initialized")
+	}
+
+	var list *metav1.APIResourceList
+	err := retryWithBackoff(ctx, func() error {
+		l, discErr := h.DiscoveryClient.ServerResourcesForGroupVersion(groupVersion)
+		if discErr != nil {
+			return discErr //nolint:wrapcheck
+		}
+		list = l
+		return nil
+	})
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("failed to discover resources for %q: %w", groupVersion, err)
+	}
+	return list, true, nil
 }
 
 // getResourceWithRetry performs a dynamic-client Get, retrying transient API errors

@@ -48,12 +48,13 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
-// retryableValidationError wraps a BackupContent validation failure encountered while
-// validating the IBU spec so handlePrep requeues instead of terminally failing Prep. At
-// Prep every BackupContent error requeues — a validation finding as well as a
-// discovery/API error (transient or not) — because BackupContent is re-validated
-// terminally at Upgrade pre-pivot and a misconfiguration can still be corrected before
-// then. Other IBU-spec validation errors are not wrapped in this type and fail Prep.
+// retryableValidationError wraps an application-backup validation failure (BackupContent
+// or the deprecated oadpContent) encountered while validating the IBU spec so handlePrep
+// requeues instead of terminally failing Prep. At Prep every such error requeues — a
+// validation finding as well as a discovery/API error (transient or not) — because both
+// paths are re-validated terminally at Upgrade pre-pivot and a misconfiguration can still
+// be corrected before then. Other IBU-spec validation errors are not wrapped in this type
+// and fail Prep.
 type retryableValidationError struct {
 	err error
 }
@@ -449,12 +450,16 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 
 	// Validate backup configmaps if provided. OADPContent is deprecated (replaced by
 	// spec.backupContent) but still honoured for backward compatibility, now backed by
-	// the local backup/restore mechanism instead of the OADP operator.
+	// the local backup/restore mechanism instead of the OADP operator. At Prep validation
+	// is non-terminal, matching the backupContent path below: any error — a validation
+	// finding or a discovery/API failure — is wrapped as retryable so Prep requeues rather
+	// than failing. oadpContent is re-validated terminally at Upgrade pre-pivot, so a
+	// misconfiguration can still be corrected before then.
 	//nolint:staticcheck // SA1019: OADPContent is deprecated but still honoured for backward compatibility
 	oadpContent := ibu.Spec.OADPContent
 	if len(oadpContent) != 0 {
 		if err := r.BackupRestore.ValidateBackupConfigmaps(ctx, oadpContent); err != nil {
-			return fmt.Errorf("failed to validate backup configmaps: %w", err)
+			return &retryableValidationError{err: fmt.Errorf("error validating backup configmaps: %w", err)}
 		}
 	}
 
@@ -504,16 +509,16 @@ func (r *ImageBasedUpgradeReconciler) validateIBUSpec(ctx context.Context, ibu *
 
 // handleValidateIBUSpecError maps a validateIBUSpec failure onto the Prep result.
 //
-// A retryable BackupContent validation error (a finding or a discovery/API failure)
-// must requeue rather than terminally fail Prep, since BackupContent is re-validated at
-// Upgrade pre-pivot and a misconfiguration can still be corrected before then. The detail
-// is surfaced in the Prep in-progress condition so the user sees why it is retrying, and
-// Prep is kept in progress (not failed). The requeue uses a fixed health-check interval
-// rather than returning the error (which would hand control to controller-runtime's
-// exponential backoff): that backoff grows unbounded, so an admin who fixes the
-// BackupContent CRs could wait a long time before the reconciler notices. The full error
-// is already visible in the condition message, so there is no need to also log it via the
-// error return.
+// A retryable application-backup validation error (a finding or a discovery/API failure
+// from BackupContent or the deprecated oadpContent) must requeue rather than terminally
+// fail Prep, since both paths are re-validated at Upgrade pre-pivot and a misconfiguration
+// can still be corrected before then. The detail is surfaced in the Prep in-progress
+// condition so the user sees why it is retrying, and Prep is kept in progress (not failed).
+// The requeue uses a fixed health-check interval rather than returning the error (which
+// would hand control to controller-runtime's exponential backoff): that backoff grows
+// unbounded, so an admin who fixes the backup configuration could wait a long time before
+// the reconciler notices. The full error is already visible in the condition message, so
+// there is no need to also log it via the error return.
 //
 // Every other validation error is a configuration error and fails Prep without requeue.
 func (r *ImageBasedUpgradeReconciler) handleValidateIBUSpecError(err error, ibu *ibuv1.ImageBasedUpgrade) (ctrl.Result, error) {
@@ -754,7 +759,13 @@ func prepSuccessDoNotRequeue(log logr.Logger, ibu *ibuv1.ImageBasedUpgrade) (ctr
 			names = append(names, ref.Name)
 		}
 		msg = fmt.Sprintf("%s; validated BackupContent: %s", msg, joinNamesBounded(names, maxBackupContentNamesLen))
-	case len(ibu.Spec.OADPContent) == 0:
+	case len(ibu.Spec.OADPContent) != 0:
+		names := make([]string, 0, len(ibu.Spec.OADPContent))
+		for _, ref := range ibu.Spec.OADPContent {
+			names = append(names, ref.Name)
+		}
+		msg = fmt.Sprintf("%s; validated oadpContent: %s", msg, joinNamesBounded(names, maxBackupContentNamesLen))
+	default:
 		msg = fmt.Sprintf("%s; no application backup configured", msg)
 	}
 
