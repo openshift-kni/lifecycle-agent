@@ -53,6 +53,16 @@ spec:
       value: "true"
   pipelineRef:
     name: fbc-pipeline
+  taskRunSpecs:
+    - pipelineTaskName: fbc-fips-check-oci-ta
+      stepSpecs:
+        # Loads the whole 4.16 operator index, which does not fit in the default 6Gi
+        - name: get-unique-related-images
+          computeResources:
+            requests:
+              memory: 12Gi
+            limits:
+              memory: 12Gi
   taskRunTemplate:
     serviceAccountName: build-pipeline-lifecycle-agent-fbc-4-16
   workspaces:
