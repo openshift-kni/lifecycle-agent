@@ -11,6 +11,12 @@ After=coreos-update-ca-trust.service
 [Service]
 Type=oneshot
 RemainAfterExit=no
+# Load the cluster proxy environment so that every host command run by
+# lca-cli post-pivot (including the etcd image pull for recert) uses
+# HTTP_PROXY/HTTPS_PROXY/NO_PROXY when configured.  The leading dash
+# makes the directive optional: the file is absent on non-proxy clusters,
+# in which case the service starts normally without proxy variables.
+EnvironmentFile=-/etc/mco/proxy.env
 ExecStart=/usr/local/bin/lca-cli post-pivot
 
 Restart=on-failure
