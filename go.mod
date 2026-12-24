@@ -48,6 +48,7 @@ require (
 
 require (
 	cel.dev/expr v0.26.0 // indirect
+	cyphar.com/go-pathrs v0.2.5 // indirect
 	dario.cat/mergo v1.0.2 // indirect
 	github.com/ProtonMail/go-crypto v1.5.2 // indirect
 	github.com/VividCortex/ewma v1.2.0 // indirect
@@ -211,5 +212,3 @@ require (
 // dependency in your project - it is recommended to use replace to pin the
 // version to the last one with the old import URL:"
 replace github.com/imdario/mergo => github.com/imdario/mergo v0.3.16
-
-replace github.com/cyphar/filepath-securejoin => github.com/cyphar/filepath-securejoin v0.5.2
