@@ -47,9 +47,10 @@
             }
         ]
     },
-    "gomod": {
-        "enabled": false
-    },
+    "ignoreDeps": [
+        "github.com/coreos/ignition",
+        "go"
+    ],
     "packageRules": [
         {
             "addLabels": [
@@ -99,6 +100,69 @@
                 "kustomize"
             ],
             "allowedVersions": "{{currentVersion}}"
+        },
+        {
+            "matchManagers": [
+                "gomod"
+            ],
+            "enabled": false
+        },
+        {
+            "description": "Skip Go module updates that need a newer Go minor version than the branch's go.mod",
+            "matchManagers": [
+                "gomod"
+            ],
+            "constraintsFiltering": "strict"
+        },
+        {
+            "description": "Update direct Go dependencies in one weekly PR, on main only. Left out are OpenShift modules, whose latest commits may not build together, modules that go.mod replaces, and go-diskfs, whose newer versions don't build with assisted-image-service",
+            "matchManagers": [
+                "gomod"
+            ],
+            "matchBaseBranches": [
+                "main"
+            ],
+            "matchDepTypes": [
+                "require"
+            ],
+            "matchPackageNames": [
+                "!github.com/openshift/**",
+                "!github.com/cyphar/filepath-securejoin",
+                "!github.com/diskfs/go-diskfs"
+            ],
+            "groupName": "Go modules",
+            "groupSlug": "go-modules",
+            "schedule": [
+                "on Saturday"
+            ],
+            "minimumReleaseAge": "7 days",
+            "enabled": true
+        },
+        {
+            "description": "Keep Kubernetes in its own PR, so a new minor that needs code changes doesn't block the other updates",
+            "matchManagers": [
+                "gomod"
+            ],
+            "matchPackageNames": [
+                "k8s.io/**",
+                "sigs.k8s.io/controller-runtime"
+            ],
+            "groupName": "Kubernetes",
+            "groupSlug": "kubernetes"
+        },
+        {
+            "description": "Keep major Go updates in their own PRs, on hold until a person has looked at them",
+            "matchManagers": [
+                "gomod"
+            ],
+            "matchUpdateTypes": [
+                "major"
+            ],
+            "groupName": null,
+            "groupSlug": null,
+            "addLabels": [
+                "do-not-merge/hold"
+            ]
         }
     ],
     "prConcurrentLimit": 10,
@@ -119,7 +183,7 @@
         ]
     },
     "vulnerabilityAlerts": {
-        "groupName": "security fixes",
-        "groupSlug": "security-fixes"
+        "groupName": "{{#if (equals manager \"gomod\")}}Go {{/if}}security fixes",
+        "groupSlug": "{{#if (equals manager \"gomod\")}}go-{{/if}}security-fixes"
     }
 }
