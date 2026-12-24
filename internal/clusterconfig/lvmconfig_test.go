@@ -18,6 +18,8 @@ package clusterconfig
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 var (
@@ -197,6 +200,220 @@ func TestFetchLvmConfig(t *testing.T) {
 			tc.validateFunc(t, lvmConfigDir, manifestsDir)
 		})
 	}
+}
+
+func TestValidateLocalVolumeForceWipe(t *testing.T) {
+	lvWithForceWipe := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-wipe",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc1",
+						"forceWipeDevicesAndDestroyAllData": true,
+					},
+				},
+			},
+		},
+	}
+
+	lvWithoutForceWipe := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-safe",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc1",
+						"forceWipeDevicesAndDestroyAllData": false,
+					},
+				},
+			},
+		},
+	}
+
+	lvWithForceWipeOmitted := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-omitted",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName": "local-sc1",
+					},
+				},
+			},
+		},
+	}
+
+	lvWithMixedStorageClassDevices := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-mixed-sc",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc-safe",
+						"forceWipeDevicesAndDestroyAllData": false,
+					},
+					map[string]any{
+						"storageClassName":                  "local-sc-wipe",
+						"forceWipeDevicesAndDestroyAllData": true,
+					},
+				},
+			},
+		},
+	}
+
+	lvWithForceWipe2 := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "local.storage.openshift.io/v1",
+			"kind":       "LocalVolume",
+			"metadata": map[string]any{
+				"name":      "lv-wipe-2",
+				"namespace": "openshift-local-storage",
+			},
+			"spec": map[string]any{
+				"storageClassDevices": []any{
+					map[string]any{
+						"storageClassName":                  "local-sc2",
+						"forceWipeDevicesAndDestroyAllData": true,
+					},
+				},
+			},
+		},
+	}
+
+	testcases := []struct {
+		name          string
+		objs          []client.Object
+		wantErr       bool
+		wantOffenders []string
+		errMsgs       []string
+	}{
+		{
+			name:          "forceWipeDevicesAndDestroyAllData is true",
+			objs:          []client.Object{lvCRD, lvWithForceWipe},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-wipe"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+		},
+		{
+			name:    "forceWipeDevicesAndDestroyAllData is false",
+			objs:    []client.Object{lvCRD, lvWithoutForceWipe},
+			wantErr: false,
+		},
+		{
+			name:    "forceWipeDevicesAndDestroyAllData is omitted",
+			objs:    []client.Object{lvCRD, lvWithForceWipeOmitted},
+			wantErr: false,
+		},
+		{
+			name:    "no LocalVolume CRD (LSO not installed)",
+			objs:    []client.Object{},
+			wantErr: false,
+		},
+		{
+			name:    "no LocalVolume CRs exist",
+			objs:    []client.Object{lvCRD},
+			wantErr: false,
+		},
+		{
+			name:          "multiple LocalVolumes with mixed settings",
+			objs:          []client.Object{lvCRD, lvWithoutForceWipe, lvWithForceWipe},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-wipe"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe"},
+		},
+		{
+			name:          "multiple LocalVolumes with forceWipe accumulates all offenders",
+			objs:          []client.Object{lvCRD, lvWithForceWipe, lvWithoutForceWipe, lvWithForceWipe2},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-wipe", "openshift-local-storage/lv-wipe-2"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-wipe", "openshift-local-storage/lv-wipe-2"},
+		},
+		{
+			name:          "single LocalVolume with mixed storageClassDevices entries",
+			objs:          []client.Object{lvCRD, lvWithMixedStorageClassDevices},
+			wantErr:       true,
+			wantOffenders: []string{"openshift-local-storage/lv-mixed-sc"},
+			errMsgs:       []string{"forceWipeDevicesAndDestroyAllData: true", "openshift-local-storage/lv-mixed-sc"},
+		},
+	}
+
+	for _, tc := range testcases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(tc.objs...).Build()
+
+			err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+			if tc.wantErr {
+				assert.Error(t, err)
+				for _, msg := range tc.errMsgs {
+					assert.Contains(t, err.Error(), msg)
+				}
+				// Verify the error is a ForceWipeValidationError with the expected offenders
+				var forceWipeErr *ForceWipeValidationError
+				if assert.True(t, errors.As(err, &forceWipeErr), "expected ForceWipeValidationError") {
+					assert.ElementsMatch(t, tc.wantOffenders, forceWipeErr.Offenders)
+				}
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateLocalVolumeForceWipe_TransientErrors(t *testing.T) {
+	t.Run("non-NotFound CRD Get error is not misclassified as ForceWipeValidationError", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(lvCRD).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, _ client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+					return fmt.Errorf("apiserver unavailable")
+				},
+			}).Build()
+
+		err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "failed to get LocalVolume CRD")
+			var forceWipeErr *ForceWipeValidationError
+			assert.False(t, errors.As(err, &forceWipeErr),
+				"transient CRD Get error must not be classified as ForceWipeValidationError")
+		}
+	})
+
+	t.Run("LocalVolume List error is not misclassified as ForceWipeValidationError", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(lvCRD).
+			WithInterceptorFuncs(interceptor.Funcs{
+				List: func(_ context.Context, _ client.WithWatch, _ client.ObjectList, _ ...client.ListOption) error {
+					return fmt.Errorf("apiserver unavailable")
+				},
+			}).Build()
+
+		err := ValidateLocalVolumeForceWipe(context.Background(), c, logr.Discard())
+		if assert.Error(t, err) {
+			assert.Contains(t, err.Error(), "failed to list LocalVolumes")
+			var forceWipeErr *ForceWipeValidationError
+			assert.False(t, errors.As(err, &forceWipeErr),
+				"transient List error must not be classified as ForceWipeValidationError")
+		}
+	})
 }
 
 func TestFetchLvmConfig_FetchLocalVolumesErrorWrapping(t *testing.T) {
