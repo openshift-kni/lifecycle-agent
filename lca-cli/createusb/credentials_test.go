@@ -859,7 +859,7 @@ func TestReadClusterConfigManifest_FromISO(t *testing.T) {
 // config-image.
 func makeConfigImageISO(t *testing.T, isoPath string, manifest []byte) {
 	t.Helper()
-	d, err := diskfs.Create(isoPath, 10*1024*1024, diskfs.Raw, diskfs.SectorSize(2048))
+	d, err := diskfs.Create(isoPath, 10*1024*1024, diskfs.SectorSize(2048))
 	require.NoError(t, err)
 
 	fs, err := d.CreateFilesystem(disk.FilesystemSpec{Partition: 0, FSType: filesystem.TypeISO9660, WorkDir: t.TempDir()})
@@ -873,5 +873,5 @@ func makeConfigImageISO(t *testing.T, isoPath string, manifest []byte) {
 	iso, ok := fs.(*iso9660.FileSystem)
 	require.True(t, ok)
 	require.NoError(t, iso.Finalize(iso9660.FinalizeOptions{RockRidge: true}))
-	require.NoError(t, d.File.Close())
+	require.NoError(t, d.Close())
 }

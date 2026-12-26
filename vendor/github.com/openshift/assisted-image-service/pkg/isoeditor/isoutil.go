@@ -1,18 +1,29 @@
 package isoeditor
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/cavaliercoder/go-cpio"
 	diskfs "github.com/diskfs/go-diskfs"
 	"github.com/diskfs/go-diskfs/disk"
 	"github.com/diskfs/go-diskfs/filesystem"
 	"github.com/diskfs/go-diskfs/filesystem/iso9660"
 	"github.com/pkg/errors"
+)
+
+const (
+	AMD64CPUArchitecture   = "amd64"
+	X86CPUArchitecture     = "x86_64"
+	ARM64CPUArchitecture   = "arm64"
+	AARCH64CPUArchitecture = "aarch64"
 )
 
 // Extract unpacks the iso contents into the working directory
@@ -27,11 +38,11 @@ func Extract(isoPath string, workDir string) error {
 		return err
 	}
 
-	files, err := fs.ReadDir("/")
+	files, err := fs.ReadDir(".")
 	if err != nil {
 		return err
 	}
-	err = copyAll(fs, "/", files, workDir)
+	err = copyAll(fs, ".", files, workDir)
 	if err != nil {
 		return err
 	}
@@ -40,25 +51,35 @@ func Extract(isoPath string, workDir string) error {
 }
 
 // recursive function for unpacking all files and directores from the given iso filesystem starting at fsDir
-func copyAll(fs filesystem.FileSystem, fsDir string, infos []os.FileInfo, targetDir string) error {
+func copyAll(fileSystem filesystem.FileSystem, fsDir string, infos []fs.DirEntry, targetDir string) error {
 	for _, info := range infos {
 		osName := filepath.Join(targetDir, info.Name())
 		fsName := filepath.Join(fsDir, info.Name())
 
-		if info.IsDir() {
-			if err := os.Mkdir(osName, info.Mode().Perm()); err != nil {
+		fi, err := info.Info()
+		if err != nil {
+			return err
+		}
+
+		// A Rock Ridge directory deeper than eight levels is relocated elsewhere on
+		// the ISO and left behind as a "child link" placeholder in its parent.
+		// Depending on how the ISO was authored the placeholder's directory flag may
+		// be unset, so fall back to the POSIX mode to recognize it as a directory
+		// whose contents still need to be recursed into.
+		if info.IsDir() || fi.Mode().IsDir() {
+			if err = os.Mkdir(osName, fi.Mode().Perm()|0o300); err != nil {
 				return err
 			}
 
-			files, err := fs.ReadDir(fsName)
+			files, err := fileSystem.ReadDir(fsName)
 			if err != nil {
 				return err
 			}
-			if err := copyAll(fs, fsName, files[:], osName); err != nil {
+			if err := copyAll(fileSystem, fsName, files, osName); err != nil {
 				return err
 			}
 		} else {
-			fsFile, err := fs.OpenFile(fsName, os.O_RDONLY)
+			fsFile, err := fileSystem.OpenFile(fsName, os.O_RDONLY)
 			if err != nil {
 				return err
 			}
@@ -94,7 +115,7 @@ func Create(outPath string, workDir string, volumeLabel string) error {
 	// we were writing to a particular partition on a device, but we are
 	// not so the minimum iso size will work for us here
 	minISOSize := 38 * 1024
-	d, err := diskfs.Create(outPath, int64(minISOSize), diskfs.Raw, diskfs.SectorSizeDefault)
+	d, err := diskfs.Create(outPath, int64(minISOSize), diskfs.SectorSizeDefault)
 	if err != nil {
 		return err
 	}
@@ -128,23 +149,22 @@ func Create(outPath string, workDir string, volumeLabel string) error {
 		if err != nil {
 			return err
 		}
+		biosEntry := &iso9660.ElToritoEntry{
+			Platform:  iso9660.BIOS,
+			Emulation: iso9660.NoEmulation,
+			BootFile:  "isolinux/isolinux.bin",
+			BootTable: true,
+		}
+		biosEntry.SetLoadSize(4)
+		efiEntry := &iso9660.ElToritoEntry{
+			Platform:  iso9660.EFI,
+			Emulation: iso9660.NoEmulation,
+			BootFile:  "images/efiboot.img",
+		}
+		efiEntry.SetLoadSize(efiSectors)
 		options.ElTorito = &iso9660.ElTorito{
 			BootCatalog: "isolinux/boot.cat",
-			Entries: []*iso9660.ElToritoEntry{
-				{
-					Platform:  iso9660.BIOS,
-					Emulation: iso9660.NoEmulation,
-					BootFile:  "isolinux/isolinux.bin",
-					BootTable: true,
-					LoadSize:  4,
-				},
-				{
-					Platform:  iso9660.EFI,
-					Emulation: iso9660.NoEmulation,
-					BootFile:  "images/efiboot.img",
-					LoadSize:  efiSectors,
-				},
-			},
+			Entries:     []*iso9660.ElToritoEntry{biosEntry, efiEntry},
 		}
 	} else if exists, _ := fileExists(filepath.Join(workDir, "images/efiboot.img")); exists {
 		// Creating an ISO with EFI boot only
@@ -155,17 +175,16 @@ func Create(outPath string, workDir string, volumeLabel string) error {
 		if exists, _ := fileExists(filepath.Join(workDir, "boot.catalog")); !exists {
 			return fmt.Errorf("missing boot.catalog file")
 		}
+		efiEntry := &iso9660.ElToritoEntry{
+			Platform:  iso9660.EFI,
+			Emulation: iso9660.NoEmulation,
+			BootFile:  "images/efiboot.img",
+		}
+		efiEntry.SetLoadSize(efiSectors)
 		options.ElTorito = &iso9660.ElTorito{
 			BootCatalog:     "boot.catalog",
 			HideBootCatalog: true,
-			Entries: []*iso9660.ElToritoEntry{
-				{
-					Platform:  iso9660.EFI,
-					Emulation: iso9660.NoEmulation,
-					BootFile:  "images/efiboot.img",
-					LoadSize:  efiSectors,
-				},
-			},
+			Entries:         []*iso9660.ElToritoEntry{efiEntry},
 		}
 	} else if exists, _ := fileExists(filepath.Join(workDir, "images/cdboot.img")); exists {
 		// Creating an ISO for S390 boot:
@@ -176,17 +195,16 @@ func Create(outPath string, workDir string, volumeLabel string) error {
 		if exists, _ := fileExists(filepath.Join(workDir, "boot.catalog")); !exists {
 			return fmt.Errorf("missing boot.catalog file")
 		}
+		biosEntry := &iso9660.ElToritoEntry{
+			Platform:  iso9660.BIOS,
+			Emulation: iso9660.NoEmulation,
+			BootFile:  "images/cdboot.img",
+		}
+		biosEntry.SetLoadSize(cdbootSectors)
 		options.ElTorito = &iso9660.ElTorito{
 			BootCatalog:     "boot.catalog",
 			HideBootCatalog: true,
-			Entries: []*iso9660.ElToritoEntry{
-				{
-					Platform:  iso9660.BIOS,
-					Emulation: iso9660.NoEmulation,
-					BootFile:  "images/cdboot.img",
-					LoadSize:  cdbootSectors,
-				},
-			},
+			Entries:         []*iso9660.ElToritoEntry{biosEntry},
 		}
 	}
 
@@ -195,12 +213,14 @@ func Create(outPath string, workDir string, volumeLabel string) error {
 
 // Returns the number of sectors to load for efi boot
 // Load Sectors * 2048 should be the size of efiboot.img rounded up to a multiple of 2048
+// For UEFI boot, the sector size is 512
+// To support iso9660 (2048) and UEFI (512), sectors must be in blocks of 512, but must also be a multiple of 2048
 func efiLoadSectors(workDir string) (uint16, error) {
 	efiStat, err := os.Stat(filepath.Join(workDir, "images/efiboot.img"))
 	if err != nil {
 		return 0, err
 	}
-	return uint16(math.Ceil(float64(efiStat.Size()) / 2048)), nil
+	return uint16(math.Ceil(float64(efiStat.Size())/2048) * 4), nil
 }
 
 func cdbootLoadSectors(workDir string) (result uint16, err error) {
@@ -235,6 +255,7 @@ func cdbootLoadSectors(workDir string) (result uint16, err error) {
 	if sectors > math.MaxUint16 {
 		sectors = math.MaxUint16
 	}
+	// nolint: gosec
 	result = uint16(sectors)
 	return
 }
@@ -340,5 +361,50 @@ func ReadFileFromISO(isoPath, filePath string) ([]byte, error) {
 
 // Gets directly the ISO 9660 filesystem (equivalent to GetFileSystem(0)).
 func GetISO9660FileSystem(d *disk.Disk) (filesystem.FileSystem, error) {
-	return iso9660.Read(d.File, d.Size, 0, 0)
+	return iso9660.Read(d.Backend, d.Size, 0, 0)
+}
+
+// fileEntry represents a single file to be added to a CPIO archive
+type fileEntry struct {
+	Content []byte
+	Path    string
+	Mode    cpio.FileMode
+}
+
+func generateCompressedCPIO(files []fileEntry) ([]byte, error) {
+	// Run gzip compression
+	compressedBuffer := new(bytes.Buffer)
+	gzipWriter := gzip.NewWriter(compressedBuffer)
+	// Create CPIO archive
+	cpioWriter := cpio.NewWriter(gzipWriter)
+
+	// Add each file to the archive
+	for _, file := range files {
+		if err := cpioWriter.WriteHeader(&cpio.Header{
+			Name: file.Path,
+			Mode: file.Mode,
+			Size: int64(len(file.Content)),
+		}); err != nil {
+			return nil, errors.Wrap(err, "Failed to write CPIO header")
+		}
+		if _, err := cpioWriter.Write(file.Content); err != nil {
+			return nil, errors.Wrap(err, "Failed to write CPIO archive")
+		}
+	}
+
+	if err := cpioWriter.Close(); err != nil {
+		return nil, errors.Wrap(err, "Failed to close CPIO archive")
+	}
+	if err := gzipWriter.Close(); err != nil {
+		return nil, errors.Wrap(err, "Failed to gzip ignition config")
+	}
+
+	padSize := (4 - (compressedBuffer.Len() % 4)) % 4
+	for i := 0; i < padSize; i++ {
+		if err := compressedBuffer.WriteByte(0); err != nil {
+			return nil, err
+		}
+	}
+
+	return compressedBuffer.Bytes(), nil
 }
