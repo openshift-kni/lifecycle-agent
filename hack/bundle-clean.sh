@@ -12,6 +12,7 @@
 #   CATALOGSOURCE_NAME: CatalogSource name (default: lifecycle-agent-catalog)
 #   OPERATORGROUP_NAME: OperatorGroup name for allnamespaces (default: global-operators)
 #   OPERATOR_SDK: path to operator-sdk (default: <repo>/bin/operator-sdk)
+#   BUNDLE_CLEAN_KEEP_NAMESPACE: keep the install namespace if true (default: false)
 
 set -euo pipefail
 if [[ "${TRACE:-0}" == "1" ]]; then
@@ -26,6 +27,7 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 : "${OPERATORGROUP_NAME:=global-operators}"
 : "${CATALOGSOURCE_NAME:=lifecycle-agent-catalog}"
 : "${OPERATOR_SDK:=${PROJECT_DIR}/bin/operator-sdk}"
+: "${BUNDLE_CLEAN_KEEP_NAMESPACE:=false}"
 
 case "${INSTALL_MODE}" in
     ownnamespace|allnamespaces) ;;
@@ -57,7 +59,9 @@ if [[ "${INSTALL_MODE}" == "ownnamespace" ]]; then
     oc delete operatorgroup "${OPERATORGROUP_NAME}" -n "${BUNDLE_NAMESPACE}" --ignore-not-found
 fi
 
-if [[ "${INSTALL_MODE}" == "ownnamespace" || "${BUNDLE_NAMESPACE}" == "${LCA_NAMESPACE}" ]]; then
+if [[ "${BUNDLE_CLEAN_KEEP_NAMESPACE}" == "true" ]]; then
+    echo "Keeping install namespace ${BUNDLE_NAMESPACE}: BUNDLE_CLEAN_KEEP_NAMESPACE is true."
+elif [[ "${INSTALL_MODE}" == "ownnamespace" || "${BUNDLE_NAMESPACE}" == "${LCA_NAMESPACE}" ]]; then
     oc delete ns "${BUNDLE_NAMESPACE}" --ignore-not-found
 else
     echo "Keeping install namespace ${BUNDLE_NAMESPACE}: not the default LCA namespace in AllNamespaces mode."
