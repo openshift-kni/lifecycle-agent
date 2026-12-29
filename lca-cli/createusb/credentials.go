@@ -37,6 +37,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -881,18 +882,14 @@ func readFileFromISO(isoPath string, pathComponents []string) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("opening %s: %w", isoPath, err)
 	}
-	defer func() {
-		if disk.File != nil {
-			_ = disk.File.Close()
-		}
-	}()
+	defer func() { _ = disk.Close() }()
 
 	fs, err := disk.GetFilesystem(0)
 	if err != nil {
 		return nil, fmt.Errorf("reading filesystem from %s: %w", isoPath, err)
 	}
 
-	dir := "/"
+	dir := "."
 	for i, want := range pathComponents {
 		entries, err := fs.ReadDir(dir)
 		if err != nil {
@@ -911,7 +908,7 @@ func readFileFromISO(isoPath string, pathComponents []string) ([]byte, error) {
 			return nil, fmt.Errorf("%q not found under %q", want, dir)
 		}
 		if i == len(pathComponents)-1 {
-			f, err := fs.OpenFile(filepath.Join(dir, match), os.O_RDONLY)
+			f, err := fs.OpenFile(path.Join(dir, match), os.O_RDONLY)
 			if err != nil {
 				return nil, fmt.Errorf("opening %q: %w", match, err)
 			}
@@ -921,7 +918,7 @@ func readFileFromISO(isoPath string, pathComponents []string) ([]byte, error) {
 			}
 			return data, nil
 		}
-		dir = filepath.Join(dir, match)
+		dir = path.Join(dir, match)
 	}
 	return nil, fmt.Errorf("empty path")
 }
