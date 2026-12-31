@@ -36,7 +36,7 @@ import (
 // public StartRestore entry. P1 (missing/leftover backup directory) is covered by
 // TestStartRestoreMissingBackup, TestStartRestoreLeftoverBackupDirNoContent and
 // TestStartRestoreMissingBackupWithBackupContent; the P2 layout-manifest checks by
-// TestLoadAndValidateBackupLayout and TestLoadGroupRestoreConfig; and P4 (real
+// TestLoadAndValidateBackupLayout and TestWriteAndLoadGroupRestoreConfig; and P4 (real
 // create/update, status-restore and CRD-establishment results) by
 // TestRestoreResourceEntryStatusGating, TestRestoreResourceEntryStatusRestorationRetries
 // and the TestCreateOrUpdateResource* tests.
@@ -112,4 +112,110 @@ func TestValidateChecksumsDetectsTampering(t *testing.T) {
 		_, err := validateChecksums(root)
 		assert.Error(t, err)
 	})
+}
+
+// findRestoreGroupDir returns the path of the first restore ordinal group directory
+// in a backup root, failing the test when none exists.
+func findRestoreGroupDir(t *testing.T, root string) string {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), restoreGroupDirPrefix) {
+			return filepath.Join(root, e.Name())
+		}
+	}
+	t.Fatalf("no restore group directory found under %s", root)
+	return ""
+}
+
+// TestStartRestoreChecksumManifestMissing verifies that a backup whose
+// checksums.sha256 is missing fails the restore terminally with a BRFailedError
+// before any resource is applied.
+func TestStartRestoreChecksumManifestMissing(t *testing.T) {
+	root := writeValidBackup(t)
+	require.NoError(t, os.Remove(filepath.Join(root, "checksums.sha256")))
+
+	h := &BRHandler{Log: logr.Discard()}
+	rt, err := h.StartRestore(context.Background(), nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedError(err), "a missing checksum manifest must fail the restore terminally, got: %v", err)
+	assert.Contains(t, err.Error(), "checksum")
+	assert.Empty(t, rt.SucceededRestores)
+}
+
+// TestStartRestoreChecksumManifestMalformedLine verifies that a checksums.sha256
+// line that does not split into exactly two fields fails the restore terminally.
+func TestStartRestoreChecksumManifestMalformedLine(t *testing.T) {
+	root := writeValidBackup(t)
+	// A line without the two-space separator does not split into exactly two fields.
+	require.NoError(t, os.WriteFile(filepath.Join(root, "checksums.sha256"),
+		[]byte("not-a-valid-checksum-line\n"), 0o600))
+
+	h := &BRHandler{Log: logr.Discard()}
+	rt, err := h.StartRestore(context.Background(), nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedError(err), "a malformed checksum line must fail the restore terminally, got: %v", err)
+	assert.Contains(t, err.Error(), "invalid checksum line")
+	assert.Empty(t, rt.SucceededRestores)
+}
+
+// TestValidateChecksumsToleratesBlankLines verifies that blank lines in
+// checksums.sha256 are skipped rather than rejected, so a trailing newline or an
+// extra blank line does not fail validation.
+func TestValidateChecksumsToleratesBlankLines(t *testing.T) {
+	root := writeValidBackup(t)
+
+	data, err := os.ReadFile(filepath.Join(root, "checksums.sha256"))
+	require.NoError(t, err)
+	// Interleave and append blank lines; validateChecksums must skip them.
+	withBlanks := "\n" + strings.ReplaceAll(string(data), "\n", "\n\n") + "\n   \n"
+	require.NoError(t, os.WriteFile(filepath.Join(root, "checksums.sha256"), []byte(withBlanks), 0o600))
+
+	validated, err := validateChecksums(root)
+	assert.NoError(t, err, "blank lines in the checksum manifest must be tolerated")
+	assert.Contains(t, validated, backupLayoutFileName,
+		"every non-blank entry must still be validated")
+}
+
+// TestStartRestoreFileNotInChecksumManifest verifies that a resource file present in
+// a restore group directory but absent from checksums.sha256 fails the restore
+// terminally (local_restore.go "not listed in checksum manifest" branch).
+func TestStartRestoreFileNotInChecksumManifest(t *testing.T) {
+	root := writeValidBackup(t)
+	groupDir := findRestoreGroupDir(t, root)
+	// This file is never added to checksums.sha256, so the loader must reject it.
+	require.NoError(t, os.WriteFile(filepath.Join(groupDir, "99_configmap_app-ns_stray.yaml"),
+		[]byte("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: stray\n  namespace: app-ns\n"), 0o600))
+
+	h := &BRHandler{Log: logr.Discard()}
+	rt, err := h.StartRestore(context.Background(), nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedError(err), "an unlisted resource file must fail the restore terminally, got: %v", err)
+	assert.Contains(t, err.Error(), "not listed in checksum manifest")
+	assert.Empty(t, rt.SucceededRestores)
+}
+
+// TestStartRestoreEmptyBackupSucceeds verifies that a backup with valid manifests
+// but no resource groups restores successfully as a no-op ("No resources to
+// restore").
+func TestStartRestoreEmptyBackupSucceeds(t *testing.T) {
+	tmp := t.TempDir()
+	origHostPath := hostPath
+	hostPath = tmp
+	t.Cleanup(func() { hostPath = origHostPath })
+
+	// Produce a valid, empty backup (layout manifest + checksum manifest, no groups)
+	// via the production write pass with no collected backups.
+	backupDir, err := prepareLocalBackupDir()
+	require.NoError(t, err)
+	writer := &BRHandler{Log: logr.Discard()}
+	require.NoError(t, writer.writeCollectedBackups(backupDir, nil, &BackupTracker{}))
+
+	h := &BRHandler{Log: logr.Discard()}
+	rt, err := h.StartRestore(context.Background(), nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	assert.NoError(t, err, "an empty backup must restore successfully as a no-op")
+	assert.Empty(t, rt.SucceededRestores)
+	assert.Empty(t, rt.FailedRestores)
+	assert.False(t, rt.NoBackupToRestore, "the backup directory exists, so this is not the no-backup case")
 }

@@ -1,14 +1,21 @@
 package backuprestore
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestExtractBackupSpecsFromConfigmaps(t *testing.T) {
@@ -1013,5 +1020,64 @@ func TestShouldPreserveStatus(t *testing.T) {
 		resource.SetKind("Service")
 		statusResources := map[string]bool{"deployments": true}
 		assert.False(t, shouldPreserveStatus(resource, statusResources))
+	})
+}
+
+// TestCreateOrUpdateSecret verifies that CreateOrUpdateSecret creates the Secret
+// when it does not exist, updates it in place when it does, and treats a create that
+// races another actor (AlreadyExists) as success.
+func TestCreateOrUpdateSecret(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Name: "sec", Namespace: "ns"}
+
+	t.Run("creates the secret when absent", func(t *testing.T) {
+		c := fake.NewClientBuilder().WithScheme(testscheme).Build()
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "ns"},
+			Data:       map[string][]byte{"password": []byte("new")},
+		}
+		require.NoError(t, CreateOrUpdateSecret(ctx, secret, c))
+
+		got := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, key, got))
+		assert.Equal(t, []byte("new"), got.Data["password"])
+	})
+
+	t.Run("updates the secret when present", func(t *testing.T) {
+		existing := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "ns"},
+			Data:       map[string][]byte{"password": []byte("old")},
+		}
+		c := fake.NewClientBuilder().WithScheme(testscheme).WithObjects(existing).Build()
+
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "ns"},
+			Data:       map[string][]byte{"password": []byte("updated")},
+		}
+		require.NoError(t, CreateOrUpdateSecret(ctx, secret, c))
+
+		got := &corev1.Secret{}
+		require.NoError(t, c.Get(ctx, key, got))
+		assert.Equal(t, []byte("updated"), got.Data["password"])
+	})
+
+	t.Run("treats an AlreadyExists race on create as success", func(t *testing.T) {
+		// The Get reports NotFound but the subsequent Create races another actor and
+		// returns AlreadyExists; CreateOrUpdateSecret must swallow it rather than fail.
+		c := fake.NewClientBuilder().
+			WithScheme(testscheme).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					return k8serrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, k.Name)
+				},
+				Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					return k8serrors.NewAlreadyExists(schema.GroupResource{Resource: "secrets"}, obj.GetName())
+				},
+			}).
+			Build()
+
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sec", Namespace: "ns"}}
+		assert.NoError(t, CreateOrUpdateSecret(ctx, secret, c),
+			"an AlreadyExists race on create must be treated as success")
 	})
 }

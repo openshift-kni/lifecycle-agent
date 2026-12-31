@@ -1020,3 +1020,532 @@ func TestApplyResourceIrregularPluralEndpoint(t *testing.T) {
 	_, err = dc.Resource(octopusesGVR).Get(context.Background(), "inky", metav1.GetOptions{})
 	assert.Error(t, err, "custom resource must not be created at the naively pluralized endpoint")
 }
+
+// crdScheme registers the CustomResourceDefinition type for the fake dynamic client
+// used by the CRD-establishment tests.
+func crdScheme() *runtime.Scheme {
+	s := runtime.NewScheme()
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"},
+		&unstructured.Unstructured{})
+	s.AddKnownTypeWithName(
+		schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinitionList"},
+		&unstructured.UnstructuredList{})
+	return s
+}
+
+// crdDiscovery advertises the customresourcedefinitions endpoint so the restore GVR
+// resolution resolves a CRD to apiextensions.k8s.io/v1.
+func crdDiscovery() *fakeDiscovery {
+	return &fakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"apiextensions.k8s.io/v1": {GroupVersion: "apiextensions.k8s.io/v1", APIResources: []metav1.APIResource{
+			{Name: "customresourcedefinitions", SingularName: "customresourcedefinition", Namespaced: false, Kind: "CustomResourceDefinition"},
+		}},
+	}}
+}
+
+// TestWaitForCRDEstablishedSuccess verifies that waitForCRDEstablished returns
+// successfully as soon as the CRD reports an Established=True status condition.
+func TestWaitForCRDEstablishedSuccess(t *testing.T) {
+	dc := dynamicfake.NewSimpleDynamicClient(crdScheme(), establishedCRD("widgets.example.io"))
+	h := &BRHandler{DynamicClient: dc, Log: logr.Discard()}
+
+	assert.NoError(t, h.waitForCRDEstablished(context.Background(), "widgets.example.io"))
+}
+
+// TestWaitForCRDEstablishedNeverEstablishedIsTerminal verifies that a CRD that is
+// applied but never becomes Established fails the restore terminally through
+// restoreResourceEntry: the error is a BRFailedError and the CRD is recorded in
+// FailedRestores. A short context deadline bounds the wait so the test stays fast.
+func TestWaitForCRDEstablishedNeverEstablishedIsTerminal(t *testing.T) {
+	dc := dynamicfake.NewSimpleDynamicClient(crdScheme())
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: crdDiscovery(), Log: logr.Discard()}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	crd := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   map[string]interface{}{"name": "widgets.example.io"},
+		"spec":       map[string]interface{}{"group": "example.io"},
+	}}
+
+	rt := &RestoreTracker{}
+	err := h.restoreResourceEntry(ctx, resourceEntry{resource: crd, fileName: "crd.yaml"}, rt)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedError(err), "a CRD that never establishes must fail the restore terminally, got: %v", err)
+	assert.Contains(t, err.Error(), "did not become established")
+	assert.Contains(t, rt.FailedRestores, "CustomResourceDefinition//widgets.example.io")
+	assert.Empty(t, rt.SucceededRestores)
+}
+
+// cachedFakeDiscovery is a CachedDiscoveryInterface whose
+// ServerResourcesForGroupVersion only answers after Invalidate has been called,
+// simulating a resource type that becomes resolvable once discovery is refreshed.
+type cachedFakeDiscovery struct {
+	discovery.CachedDiscoveryInterface
+	byGV        map[string]*metav1.APIResourceList
+	invalidated bool
+}
+
+func (c *cachedFakeDiscovery) ServerResourcesForGroupVersion(groupVersion string) (*metav1.APIResourceList, error) {
+	if !c.invalidated {
+		return nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "APIResourceList"}, groupVersion)
+	}
+	if list, ok := c.byGV[groupVersion]; ok {
+		return list, nil
+	}
+	return nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "APIResourceList"}, groupVersion)
+}
+
+func (c *cachedFakeDiscovery) Invalidate() { c.invalidated = true }
+
+// TestResolveGVRWithRetryRefreshesDiscovery verifies that resolveGVRWithRetry
+// refreshes discovery (invalidateDiscovery) and retries when the resource type is
+// not yet registered (isNoMatchError), then resolves it after the refresh.
+func TestResolveGVRWithRetryRefreshesDiscovery(t *testing.T) {
+	disc := &cachedFakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"example.io/v1": {GroupVersion: "example.io/v1", APIResources: []metav1.APIResource{
+			{Name: "widgets", SingularName: "widget", Namespaced: true, Kind: "Widget"},
+		}},
+	}}
+	h := &BRHandler{DiscoveryClient: disc, Log: logr.Discard()}
+
+	gvk := schema.GroupVersionKind{Group: "example.io", Version: "v1", Kind: "Widget"}
+	gvr, err := h.resolveGVRWithRetry(context.Background(), gvk)
+	assert.NoError(t, err)
+	assert.Equal(t, schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "widgets"}, gvr)
+	assert.True(t, disc.invalidated, "discovery must be invalidated when the type is not yet registered")
+}
+
+// TestApplyResourceRetriesTransientThenSucceeds verifies that applyResource retries
+// a transient create error with a bounded backoff and then succeeds.
+func TestApplyResourceRetriesTransientThenSucceeds(t *testing.T) {
+	withFastTransientBackoff(t)
+	dc := dynamicfake.NewSimpleDynamicClient(newConfigMapScheme())
+	disc := &fakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"v1": {GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap"},
+		}},
+	}}
+
+	var createAttempts int
+	dc.PrependReactor("create", "configmaps", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		createAttempts++
+		if createAttempts == 1 {
+			return true, nil, k8serrors.NewServiceUnavailable("kube-apiserver is temporarily unavailable")
+		}
+		return false, nil, nil
+	})
+
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: disc, Log: logr.Discard()}
+	cm := newConfigMap("cm1", "ns1", "v")
+	unstructured.RemoveNestedField(cm.Object, "metadata", "resourceVersion")
+
+	assert.NoError(t, h.applyResource(context.Background(), cm))
+	assert.Equal(t, 2, createAttempts, "a transient create error must be retried once then succeed")
+}
+
+// TestRestoreResourceEntryApplyFailureIsBRFailedError verifies that a non-transient
+// apply failure in restoreResourceEntry is returned as a terminal BRFailedError and
+// the resource is recorded in FailedRestores.
+func TestRestoreResourceEntryApplyFailureIsBRFailedError(t *testing.T) {
+	dc := dynamicfake.NewSimpleDynamicClient(newConfigMapScheme())
+	disc := &fakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"v1": {GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap"},
+		}},
+	}}
+	dc.PrependReactor("create", "configmaps", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewInternalError(fmt.Errorf("boom"))
+	})
+
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: disc, Log: logr.Discard()}
+	rt := &RestoreTracker{}
+	err := h.restoreResourceEntry(context.Background(), resourceEntry{
+		resource: newConfigMap("cm1", "ns1", "v"), fileName: "cm1.yaml",
+	}, rt)
+	assert.Error(t, err)
+	assert.True(t, IsBRFailedError(err), "a failed apply must yield a terminal restore error, got: %v", err)
+	assert.Contains(t, rt.FailedRestores, "ConfigMap/ns1/cm1")
+	assert.Empty(t, rt.SucceededRestores)
+}
+
+// TestSortResourcesByWave verifies that resources are ordered by their restore
+// wave-order (Namespace, then CRD, then the shared middle group, then Service).
+func TestSortResourcesByWave(t *testing.T) {
+	resources := []resourceEntry{
+		{resource: newUnstructuredWithLabels("Service", "svc", "", nil)},
+		{resource: newUnstructuredWithLabels("Namespace", "ns", "", nil)},
+		{resource: newUnstructuredWithLabels("ConfigMap", "cm", "", nil)},
+		{resource: newUnstructuredWithLabels("CustomResourceDefinition", "crd", "", nil)},
+	}
+	sortResourcesByWave(resources)
+
+	var kinds []string
+	for _, r := range resources {
+		kinds = append(kinds, r.resource.GetKind())
+	}
+	assert.Equal(t, []string{"Namespace", "CustomResourceDefinition", "ConfigMap", "Service"}, kinds)
+}
+
+// TestGetWaveOrderDefaultForUnknownKind verifies the wave-order lookup, including
+// the default order (100) applied to a kind that is not in the table.
+func TestGetWaveOrderDefaultForUnknownKind(t *testing.T) {
+	assert.Equal(t, 0, getWaveOrder(newUnstructuredWithLabels("Namespace", "n", "", nil)))
+	assert.Equal(t, 1, getWaveOrder(newUnstructuredWithLabels("CustomResourceDefinition", "c", "", nil)))
+	assert.Equal(t, 5, getWaveOrder(newUnstructuredWithLabels("ConfigMap", "c", "", nil)))
+	assert.Equal(t, 100, getWaveOrder(newUnstructuredWithLabels("Widget", "w", "", nil)),
+		"an unknown kind must sort into the default final wave")
+}
+
+// TestNumericValue verifies the numeric coercion used to read port/nodePort values
+// decoded as int64, float64, int32, int or a numeric string, and that a
+// non-numeric value is reported as absent.
+func TestNumericValue(t *testing.T) {
+	cases := []struct {
+		name string
+		in   interface{}
+		want int
+		ok   bool
+	}{
+		{"int64", int64(5), 5, true},
+		{"float64", float64(7), 7, true},
+		{"int32", int32(9), 9, true},
+		{"int", 11, 11, true},
+		{"numeric string", "13", 13, true},
+		{"non-numeric string", "nope", 0, false},
+		{"unsupported type", true, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := numericValue(tc.in)
+			assert.Equal(t, tc.ok, ok)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestPluralizeKindConsonantY verifies that a kind ending in a consonant followed
+// by "y" pluralizes to "...ies" while a vowel + "y" simply gains an "s".
+func TestPluralizeKindConsonantY(t *testing.T) {
+	assert.Equal(t, "policies", pluralizeKind("Policy"), "consonant + y must pluralize to -ies")
+	assert.Equal(t, "gateways", pluralizeKind("Gateway"), "vowel + y must simply gain an s")
+}
+
+// TestPrepareServiceAccountForRestore verifies that the auto-generated token and
+// dockercfg secret references are filtered from a ServiceAccount's secrets and
+// imagePullSecrets while user-managed references (and non-object entries) are kept.
+func TestPrepareServiceAccountForRestore(t *testing.T) {
+	sa := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "ServiceAccount",
+		"metadata":   map[string]interface{}{"name": "sa", "namespace": "ns"},
+		"secrets": []interface{}{
+			map[string]interface{}{"name": "sa-token-abcde"},
+			map[string]interface{}{"name": "keep-secret"},
+			map[string]interface{}{"name": "sa-dockercfg-xyz"},
+			"not-an-object-ref",
+		},
+		"imagePullSecrets": []interface{}{
+			map[string]interface{}{"name": "sa-dockercfg-pull"},
+			map[string]interface{}{"name": "keep-pull"},
+		},
+	}}
+
+	prepareServiceAccountForRestore(sa)
+
+	secrets, _, _ := unstructured.NestedSlice(sa.Object, "secrets")
+	var secretNames []string
+	for _, s := range secrets {
+		if m, ok := s.(map[string]interface{}); ok {
+			secretNames = append(secretNames, m["name"].(string))
+			continue
+		}
+		secretNames = append(secretNames, s.(string))
+	}
+	assert.ElementsMatch(t, []string{"keep-secret", "not-an-object-ref"}, secretNames,
+		"auto-generated token/dockercfg refs must be dropped, other refs preserved")
+
+	pullSecrets, _, _ := unstructured.NestedSlice(sa.Object, "imagePullSecrets")
+	var pullNames []string
+	for _, s := range pullSecrets {
+		pullNames = append(pullNames, s.(map[string]interface{})["name"].(string))
+	}
+	assert.Equal(t, []string{"keep-pull"}, pullNames,
+		"auto-generated dockercfg imagePullSecrets must be dropped")
+}
+
+// TestPrepareSecretForRestore verifies that a service-account-token Secret has its
+// service-account.uid annotation and its token/ca.crt data stripped, while a
+// non-token Secret is left unchanged.
+func TestPrepareSecretForRestore(t *testing.T) {
+	t.Run("service-account-token secret is sanitized", func(t *testing.T) {
+		secret := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata": map[string]interface{}{
+				"name":      "sa-token-abc",
+				"namespace": "ns",
+				"annotations": map[string]interface{}{
+					"kubernetes.io/service-account.uid":  "uid-123",
+					"kubernetes.io/service-account.name": "sa",
+				},
+			},
+			"type": "kubernetes.io/service-account-token",
+			"data": map[string]interface{}{
+				"token":     "dG9rZW4=",
+				"ca.crt":    "Y2E=",
+				"namespace": "bnM=",
+			},
+		}}
+
+		prepareSecretForRestore(secret)
+
+		annotations := secret.GetAnnotations()
+		_, uidPresent := annotations["kubernetes.io/service-account.uid"]
+		assert.False(t, uidPresent, "the service-account.uid annotation must be stripped")
+		assert.Equal(t, "sa", annotations["kubernetes.io/service-account.name"], "other annotations are preserved")
+
+		data, _, _ := unstructured.NestedMap(secret.Object, "data")
+		_, tokenPresent := data["token"]
+		_, caPresent := data["ca.crt"]
+		assert.False(t, tokenPresent, "the token must be stripped")
+		assert.False(t, caPresent, "the ca.crt must be stripped")
+		assert.Contains(t, data, "namespace", "unrelated data entries are preserved")
+	})
+
+	t.Run("non-token secret is unchanged", func(t *testing.T) {
+		secret := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]interface{}{"name": "opaque", "namespace": "ns"},
+			"type":       "Opaque",
+			"data":       map[string]interface{}{"password": "cw=="},
+		}}
+
+		prepareSecretForRestore(secret)
+
+		data, _, _ := unstructured.NestedMap(secret.Object, "data")
+		assert.Contains(t, data, "password", "an Opaque secret must be left untouched")
+	})
+}
+
+// TestPreparePVCForRestore verifies that the controller-assigned binding
+// annotations are removed from a PVC, and that the annotations field is dropped
+// entirely when only those annotations were present.
+func TestPreparePVCForRestore(t *testing.T) {
+	t.Run("binding annotations stripped, others kept", func(t *testing.T) {
+		pvc := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "PersistentVolumeClaim",
+			"metadata": map[string]interface{}{
+				"name":      "pvc",
+				"namespace": "ns",
+				"annotations": map[string]interface{}{
+					"pv.kubernetes.io/bind-completed":               "yes",
+					"pv.kubernetes.io/bound-by-controller":          "yes",
+					"volume.kubernetes.io/storage-provisioner":      "topolvm.io",
+					"volume.beta.kubernetes.io/storage-provisioner": "topolvm.io",
+					"volume.kubernetes.io/selected-node":            "node-1",
+					"keep.me/annotation":                            "value",
+				},
+			},
+		}}
+
+		preparePVCForRestore(pvc)
+
+		annotations := pvc.GetAnnotations()
+		for _, stripped := range []string{
+			"pv.kubernetes.io/bind-completed",
+			"pv.kubernetes.io/bound-by-controller",
+			"volume.kubernetes.io/storage-provisioner",
+			"volume.beta.kubernetes.io/storage-provisioner",
+			"volume.kubernetes.io/selected-node",
+		} {
+			_, present := annotations[stripped]
+			assert.Falsef(t, present, "annotation %s must be stripped", stripped)
+		}
+		assert.Equal(t, "value", annotations["keep.me/annotation"], "unrelated annotations are preserved")
+	})
+
+	t.Run("annotations field dropped when only binding annotations were present", func(t *testing.T) {
+		pvc := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "PersistentVolumeClaim",
+			"metadata": map[string]interface{}{
+				"name":      "pvc",
+				"namespace": "ns",
+				"annotations": map[string]interface{}{
+					"pv.kubernetes.io/bind-completed": "yes",
+				},
+			},
+		}}
+
+		preparePVCForRestore(pvc)
+
+		_, found, _ := unstructured.NestedMap(pvc.Object, "metadata", "annotations")
+		assert.False(t, found, "the annotations field must be removed when it would otherwise be empty")
+	})
+}
+
+// TestPrepareJobForRestore verifies that the controller-uid labels are removed from
+// both the Job selector and the pod template while unrelated labels are preserved.
+func TestPrepareJobForRestore(t *testing.T) {
+	job := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "batch/v1",
+		"kind":       "Job",
+		"metadata":   map[string]interface{}{"name": "job", "namespace": "ns"},
+		"spec": map[string]interface{}{
+			"selector": map[string]interface{}{
+				"matchLabels": map[string]interface{}{
+					"controller-uid":                     "uid-1",
+					"batch.kubernetes.io/controller-uid": "uid-1",
+					"app":                                "demo",
+				},
+			},
+			"template": map[string]interface{}{
+				"metadata": map[string]interface{}{
+					"labels": map[string]interface{}{
+						"controller-uid":                     "uid-1",
+						"batch.kubernetes.io/controller-uid": "uid-1",
+						"app":                                "demo",
+					},
+				},
+			},
+		},
+	}}
+
+	prepareJobForRestore(job)
+
+	selectorLabels, _, _ := unstructured.NestedMap(job.Object, "spec", "selector", "matchLabels")
+	assert.NotContains(t, selectorLabels, "controller-uid")
+	assert.NotContains(t, selectorLabels, "batch.kubernetes.io/controller-uid")
+	assert.Equal(t, "demo", selectorLabels["app"], "unrelated selector labels are preserved")
+
+	templateLabels, _, _ := unstructured.NestedMap(job.Object, "spec", "template", "metadata", "labels")
+	assert.NotContains(t, templateLabels, "controller-uid")
+	assert.NotContains(t, templateLabels, "batch.kubernetes.io/controller-uid")
+	assert.Equal(t, "demo", templateLabels["app"], "unrelated template labels are preserved")
+}
+
+// TestPrepareRouteForRestore verifies that a Route's generated host is cleared only
+// when the openshift.io/host.generated annotation is "true", and a user-set host is
+// preserved otherwise.
+func TestPrepareRouteForRestore(t *testing.T) {
+	t.Run("generated host is cleared", func(t *testing.T) {
+		route := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "route.openshift.io/v1",
+			"kind":       "Route",
+			"metadata": map[string]interface{}{
+				"name":        "r",
+				"namespace":   "ns",
+				"annotations": map[string]interface{}{"openshift.io/host.generated": "true"},
+			},
+			"spec": map[string]interface{}{"host": "r-ns.apps.example.com"},
+		}}
+
+		prepareRouteForRestore(route)
+
+		_, present, _ := unstructured.NestedString(route.Object, "spec", "host")
+		assert.False(t, present, "a generated host must be cleared so it is regenerated on restore")
+	})
+
+	t.Run("user-set host is preserved", func(t *testing.T) {
+		route := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "route.openshift.io/v1",
+			"kind":       "Route",
+			"metadata":   map[string]interface{}{"name": "r", "namespace": "ns"},
+			"spec":       map[string]interface{}{"host": "custom.example.com"},
+		}}
+
+		prepareRouteForRestore(route)
+
+		host, present, _ := unstructured.NestedString(route.Object, "spec", "host")
+		assert.True(t, present)
+		assert.Equal(t, "custom.example.com", host, "a user-set host must be preserved")
+	})
+}
+
+// TestSkipAutoGeneratedSecret verifies the auto-generated service-account-token
+// detection: only a service-account-token Secret whose name matches its
+// service-account's token prefix is skipped.
+func TestSkipAutoGeneratedSecret(t *testing.T) {
+	newSecret := func(name, secretType string, annotations map[string]interface{}) *unstructured.Unstructured {
+		obj := map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Secret",
+			"metadata":   map[string]interface{}{"name": name, "namespace": "ns"},
+			"type":       secretType,
+		}
+		if annotations != nil {
+			obj["metadata"].(map[string]interface{})["annotations"] = annotations
+		}
+		return &unstructured.Unstructured{Object: obj}
+	}
+
+	t.Run("matching service-account token is skipped", func(t *testing.T) {
+		s := newSecret("sa-token-abc", "kubernetes.io/service-account-token",
+			map[string]interface{}{"kubernetes.io/service-account.name": "sa"})
+		assert.True(t, skipAutoGeneratedSecret(s))
+	})
+	t.Run("non-token secret type is not skipped", func(t *testing.T) {
+		s := newSecret("sa-token-abc", "Opaque",
+			map[string]interface{}{"kubernetes.io/service-account.name": "sa"})
+		assert.False(t, skipAutoGeneratedSecret(s))
+	})
+	t.Run("token secret without the service-account annotation is not skipped", func(t *testing.T) {
+		s := newSecret("sa-token-abc", "kubernetes.io/service-account-token", nil)
+		assert.False(t, skipAutoGeneratedSecret(s))
+	})
+	t.Run("name not matching the token prefix is not skipped", func(t *testing.T) {
+		s := newSecret("my-secret", "kubernetes.io/service-account-token",
+			map[string]interface{}{"kubernetes.io/service-account.name": "sa"})
+		assert.False(t, skipAutoGeneratedSecret(s))
+	})
+}
+
+// TestRestoreResourceEntrySkipsAutoGeneratedSecret verifies that an auto-generated
+// service-account-token Secret is skipped by restoreResourceEntry: it is never
+// applied and is recorded in neither SucceededRestores nor FailedRestores.
+func TestRestoreResourceEntrySkipsAutoGeneratedSecret(t *testing.T) {
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "Secret"}, &unstructured.Unstructured{})
+	scheme.AddKnownTypeWithName(schema.GroupVersionKind{Version: "v1", Kind: "SecretList"}, &unstructured.UnstructuredList{})
+	dc := dynamicfake.NewSimpleDynamicClient(scheme)
+
+	var creates int
+	dc.PrependReactor("create", "secrets", func(action clienttesting.Action) (bool, runtime.Object, error) {
+		creates++
+		return false, nil, nil
+	})
+
+	h := &BRHandler{DynamicClient: dc, DiscoveryClient: &fakeDiscovery{byGV: map[string]*metav1.APIResourceList{
+		"v1": {GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "secrets", SingularName: "secret", Namespaced: true, Kind: "Secret"},
+		}},
+	}}, Log: logr.Discard()}
+
+	secret := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata": map[string]interface{}{
+			"name":        "sa-token-abc",
+			"namespace":   "ns",
+			"annotations": map[string]interface{}{"kubernetes.io/service-account.name": "sa"},
+		},
+		"type": "kubernetes.io/service-account-token",
+	}}
+
+	rt := &RestoreTracker{}
+	err := h.restoreResourceEntry(context.Background(), resourceEntry{resource: secret, fileName: "secret.yaml"}, rt)
+	assert.NoError(t, err)
+	assert.Empty(t, rt.SucceededRestores, "an auto-generated token secret must not be recorded as restored")
+	assert.Empty(t, rt.FailedRestores)
+	assert.Zero(t, creates, "an auto-generated token secret must never be applied")
+
+	_, err = dc.Resource(secretGVR).Namespace("ns").Get(context.Background(), "sa-token-abc", metav1.GetOptions{})
+	assert.Error(t, err, "the skipped secret must not exist in the cluster")
+}
