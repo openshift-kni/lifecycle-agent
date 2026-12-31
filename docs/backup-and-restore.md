@@ -202,7 +202,7 @@ silently applying the leftover backup.
   validation so a typo surfaces as an error instead:
 
   ```console
-  oc apply --server-side --field-validation=Strict -f my-backup-content.yaml
+  oc apply --server-side --validate=strict -f my-backup-content.yaml
   # or
   oc create --validate=strict -f my-backup-content.yaml
   ```

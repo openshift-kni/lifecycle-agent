@@ -183,14 +183,19 @@ spec:
   - kind: deployments
   - kind: persistentvolumeclaims
   clusterScopedResources:
-  - kind: persistentvolumes
-  - kind: logicalvolumes.topolvm.io
+  - kind: persistentvolumes            # LVMS-backed clusters only
+  - kind: logicalvolumes.topolvm.io    # LVMS-backed clusters only
 ```
+
+> **Note:** The `persistentvolumes` and `logicalvolumes.topolvm.io` cluster-scoped
+> entries apply only to LVMS-backed clusters. On an LSO-backed cluster, omit both:
+> `logicalvolumes.topolvm.io` is not in API discovery there (Prep validation would
+> fail), and the PVs are static so `persistentvolumes` must not be backed up.
 
 Apply it with strict field validation so a typo is reported rather than silently pruned:
 
 ```shell
-oc apply --server-side --field-validation=Strict -f my-backup-content.yaml
+oc apply --server-side --validate=strict -f my-backup-content.yaml
 ```
 
 For the full field reference and worked examples (platform/ACM and LVMS content), see
