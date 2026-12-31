@@ -10,14 +10,15 @@ The Lifecycle Agent (LCA) Operator provides local, on-cluster lifecycle manageme
 [Single Node OpenShift (SNO)](https://docs.openshift.com/container-platform/latest/installing/installing_sno/install-sno-preparing-to-install-sno.html)
 clusters. It performs image-based upgrades by pivoting between OSTree stateroots, enabling
 fast, reliable major-version upgrades with automatic rollback on failure. A seed image
-captured from a reference SNO is used to build the target stateroot, and OADP/Velero
-backup-restore preserves application and platform state across the upgrade.
+captured from a reference SNO is used to build the target stateroot, and a built-in local
+backup/restore preserves application and platform state across the upgrade — no external
+object storage or OADP operator is required.
 
 ## Key Features
 
 - **Image-based upgrades** via OSTree stateroot pivoting
 - **Seed image generation** from a running SNO cluster
-- **OADP-based backup/restore** of cluster and application state
+- **Built-in local backup/restore** of cluster and application state
 - **IP configuration management** during upgrades
 - **Automatic rollback** on upgrade failure or timeout
 - **Container image pre-caching** to reduce upgrade downtime
@@ -42,7 +43,7 @@ The `ImageBasedUpgrade` controller implements a stage-based state machine:
 
 - **Idle** — Default state; cleanup of previous upgrade artifacts
 - **Prep** — Pulls the seed image, sets up a new OSTree stateroot, and optionally pre-caches container images
-- **Upgrade** — Takes OADP backups, pivots to the new stateroot, restores backups, and reconfigures the cluster
+- **Upgrade** — Captures the local backup, pivots to the new stateroot, restores it, and reconfigures the cluster
 - **Rollback** — Reverts to the previous stateroot if the upgrade fails or is manually triggered
 
 ## Getting Started
@@ -78,7 +79,7 @@ make ci-job      # Full CI pipeline (generate, fmt, vet, lint, test)
 
 - [Image-Based Upgrade](docs/image-based-upgrade.md)
 - [Seed Image Generation](docs/seed-image-generation.md)
-- [Backup/Restore with OADP](docs/backuprestore-with-oadp.md)
+- [Backup and Restore](docs/backup-and-restore.md)
 - [Post-Pivot Configuration](docs/post-pivot-configuration.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Examples](docs/examples.md)

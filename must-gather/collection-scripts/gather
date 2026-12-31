@@ -24,10 +24,6 @@ version >> $BASE_COLLECTION_PATH/version
 $SCRIPT_DIR/gather_lca $BASE_COLLECTION_PATH $MUST_GATHER_LOGFILE_PATH &
 pids+=($!)
 
-# Gather oadp logs
-$SCRIPT_DIR/gather_oadp $BASE_COLLECTION_PATH $MUST_GATHER_LOGFILE_PATH &
-pids+=($!)
-
 # Gather sriov logs
 $SCRIPT_DIR/gather_sriov $BASE_COLLECTION_PATH $MUST_GATHER_LOGFILE_PATH &
 pids+=($!)

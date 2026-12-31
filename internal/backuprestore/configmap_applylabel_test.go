@@ -448,7 +448,7 @@ spec: {}
 }
 
 // acmKlusterletApplyLabel is the apply-label annotation from the documented ACM
-// acm-klusterlet example (docs/backuprestore-with-oadp.md, "Platform backup and restore
+// acm-klusterlet example (docs/backup-and-restore.md, "Platform backup and restore
 // CRs"). It references a CustomResourceDefinition
 // (apiextensions.k8s.io/v1/customresourcedefinitions/klusterlets.operator.open-cluster-management.io)
 // even though the spec below does not list customresourcedefinitions in

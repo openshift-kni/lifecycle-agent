@@ -48,11 +48,11 @@ The Lifecycle Agent provides orchestration of an IBU on the target SNO via the `
   - This stage can only be set if the prep stage completed successfully.
   - This is where the actual upgrade happens. It consists of three main steps: pre-pivot, pivot and post-pivot.
     - Before pivoting the new state root, LCA collects the required cluster specific info/artifacts and store them in
-      the new state root. It also performs [backups](backup-and-restore). Additionally, it exports CRs specified by the
+      the new state root. It also performs [backups](backup-and-restore.md). Additionally, it exports CRs specified by the
 `extraManifests` field in the IBU spec as well as the CRs described in the ZTP policies bound to the cluster for the
 target OCP version.
     - Once pre pivot step is completed, LCA makes the new state root the default and reboots the node.
-    - After booting from the new state root, LCA reconfigures the cluster so it looks like the original cluster by applying cluster specific info saved in the pre-pivot step (ref recert?). It and applies all saved CRs, and restores the [backups](backup-and-restore).
+    - After booting from the new state root, LCA reconfigures the cluster so it looks like the original cluster by applying cluster specific info saved in the pre-pivot step (ref recert?). It and applies all saved CRs, and restores the [backups](backup-and-restore.md).
 
 - Rollback
   - This is an optional stage. It can be set if upgrade has gone beyond the pivot step, whether it has completed, failed or still in progress. The LCA performs the rollback by setting the original state root as default and rebooting the node.
@@ -74,9 +74,10 @@ A requirement of IBU is that the application version does not change over the up
 
 It will also be used for a small number of platform artifacts that will not change over the upgrade (ex. ACM klusterlet).
 
-The OADP operator is used to implement the backup and restore functionality. A configmap(s) is applied to the cluster and
-specified by the `oadpContent` field in the [IBU CR](#imagebasedupgrade-cr). This configmap will contain a set of OADP
-backup and restore CR. Refer to [backuprestore-with-oadp](backuprestore-with-oadp.md).
+LCA implements backup and restore with a built-in, local backup engine — no OADP operator, object storage, or
+`DataProtectionApplication` is required. The content to back up is declared either through the recommended `backupContent`
+field (referencing `BackupContent` CRs by name) or through the deprecated `oadpContent` field (referencing ConfigMaps of
+Velero-format Backup/Restore CRs) in the [IBU CR](#imagebasedupgrade-cr). Refer to [backup-and-restore](backup-and-restore.md).
 
 ### Extra Manifests
 
@@ -157,8 +158,7 @@ The target SNO has the following prerequisites:
   - Same number of cores.
   - Same performance tuning (i.e., reserved CPUs).
 - LCA operator must be deployed, version must be compatible with the seed.
-- The OADP operator is installed along with a DataProtectionApplication CR. OADP has connectivity to a S3 backend
-- The target cluster must have a dedicated partition configured for `/var/lib/containers`
+- The target cluster must have a dedicated partition configured for `/var/lib/containers` (this also holds the local backup directory)
 
 ## ImageBasedUpgrade CR
 
@@ -166,7 +166,8 @@ The spec fields include:
 
 - stage: defines the desired stage for the IBU (Idle, Prep, Upgrade or Rollback)
 - seedImageRef: defines the target OCP version, the seed image to be used, and the secret required for accessing the image
-- oadpContent: defines the list of config maps where the OADP backup / restore CRs are stored. This is optional
+- backupContent: defines the list of name-only references to `BackupContent` CRs that declare the backup/restore content for the upgrade. The referenced CRs are read from LCA's install namespace. This is optional
+- oadpContent: (deprecated, removal release TBD) defines the list of config maps where the Velero-format backup / restore CRs are stored. Mutually exclusive with `backupContent`. This is optional. Use `backupContent` instead
 - extraManifests: defines the list of config maps where the additional CRs to be re-applied are stored
 - autoRollbackOnFailure: configures the auto-rollback feature for upgrade failure, which is enabled by default
   - initMonitorTimeoutSeconds: set the LCA Init Monitor timeout duration, in seconds. The default value is 1800 (30 minutes).
@@ -393,7 +394,7 @@ The administrator patches the imagebasedupgrade CR:
 
 - Set the stage to "Prep"
 - Update the seedImageRef to the desired version and the seed image path
-- Optional: Provide a reference to a configmap(s) of OADP backup and restore CRs, oadpContent
+- Optional: Provide the backup/restore content, either `backupContent` (references to `BackupContent` CRs) or the deprecated `oadpContent` (references to ConfigMaps of Velero-format CRs)
 - Optional: Provide a reference to a configmap(s) of extra manifests, extraManifests
 
 ```console
@@ -402,7 +403,7 @@ oc patch imagebasedupgrade upgrade -n openshift-lifecycle-agent --type='json' -p
     "op": "replace",
     "path": "/spec",
     "value": {
-      "oadpContent": [{"name": "oadp-cm", "namespace": "openshift-adp"}],
+      "backupContent": [{"name": "my-backup-content"}],
       "extraManifests": [{"name": "test-extramanifests", "namespace": "openshift-lifecycle-agent"}],
       "stage": "Prep",
       "seedImageRef": {
@@ -418,7 +419,7 @@ oc patch imagebasedupgrade upgrade -n openshift-lifecycle-agent --type='json' -p
 The "Prep" stage will:
 
 1. Perform various validation steps on IBU CR. This includes (but not limited to) the following:
-   - If the oadpContent (or backupContent) is populated, validate the backup configuration. Validation is non-terminal during Prep (findings/API errors requeue Prep) and terminal at Upgrade pre-pivot; both share one validation (see [backuprestore-with-oadp](backuprestore-with-oadp.md)).
+   - If the backupContent (or deprecated oadpContent) is populated, validate the backup configuration. Validation is non-terminal during Prep (findings/API errors requeue Prep) and terminal at Upgrade pre-pivot; both share one validation (see [backup-and-restore](backup-and-restore.md)).
    - If the extraManifests is populated, validate that the specified configmap has been applied and is valid
      - Validation errors from Dry-run such as Invalid and webhook BadRequest types are treated as warnings. This also includes cases where CRDs are missing from the current stateroot and dependent namespace does not exist on the current stateroot but is also not found in the configmaps.
     LCA doesn't block the upgrade due to validation warnings. Instead, it updates the Prep status condition with a warning message and annotates IBU with the annotation `extra-manifest.lca.openshift.io/validation-warning`, providing detailed information about the failures
@@ -563,8 +564,7 @@ Pre-pivot:
 
 - LCA collects the required cluster specific info/artifacts and stores them in the new state root. This includes hostname, nmconnection files, cluster ID, NodeIP and various OCP platform CRs(i.e., imagecontentimagecontentsourcepolicies, localvolumes.local.storage.openshift.io) from etcd.
 - If LVMS is used, automatically update dynamic PVs with `.spec.persistentVolumeReclaimPolicy=Delete` to `Retain`.
-- Applies OADP backup CRs as specified by the `oadpContent` field in the IBU spec. Refer to [backuprestore-with-oadp](backuprestore-with-oadp.md).
-- Stores OADP restore CRs as specified by the `oadpContent` field in the IBU spec to the new state root. Refer to [backuprestore-with-oadp](backuprestore-with-oadp.md).
+- Captures the configured backup content (via the `backupContent` field, or the deprecated `oadpContent` field) into the local backup directory on the new state root. Refer to [backup-and-restore](backup-and-restore.md).
 - Stores CRs specified by the `extraManifests` field in the IBU spec as well as the CRs described in the ZTP policies bound to the cluster for the target OCP version to the new state root.
 - Stores LVM config to the new state root.
 - Stores a copy of the IBU CR to the new state root.
@@ -583,7 +583,7 @@ Post-Pivot
 - Restore the remaining platform configuration.
 - Wait for the platform to recover - Cluster/day2 operators and MCP are stable.
 - Apply extra manifests that were saved pre-pivot.
-- Apply any OADP restore CRs that were saved pre-pivot. Platform artifacts will be restored first, including ACM artifacts if the system is managed by ACM.
+- Restore the resources captured in the local backup directory pre-pivot. Platform artifacts will be restored first, including ACM artifacts if the system is managed by ACM.
 - If LVMS is used, automatically restores the `.spec.persistentVolumeReclaimPolicy` field of PVs to its original (pre-pivot) value.
 
 Upon completion, the condition will be updated to `Upgrade completed`.
@@ -755,7 +755,7 @@ This will:
 
 - Remove the old state root
 - Cleanup precaching resources
-- Delete OADP backups CRs
+- Delete the local backup directory (`/var/lib/containers/lca-backups`)
 - Remove IBU files from the file system
 
 Once completed, the system is ready for the next upgrade.

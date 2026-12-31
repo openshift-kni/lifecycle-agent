@@ -40,7 +40,6 @@ The seed SNO configuration has some pre-requisites:
   - Same IP version, ie. IPv4 vs IPv6.
   - If the workload is currently running on target SNO(s) with cgroups v1 and cannot support v2, then the seed SNO must
     be configured to set the cgroups version to v1 as well.
-- OADP operator must be deployed.
 - Container storage must be setup as shared between stateroots, such as with a separate partition, and this setup must
   align between the seed and target SNOs, ie. using the same mount target. If mounted using partition label, for
   example, the same label must be used on seed and target SNOs.
@@ -55,7 +54,7 @@ The seed SNO must also include:
 - If the target SNO requires a performance profile, this must also be applied on the seed SNO.
 - All machine configs that are required for the target SNO must also be applied on the seed SNO, as these would result
   in a reboot if applied during the upgrade.
-- The full set of required Day2 operators, including the Lifecycle Agent Operator and the OADP Operator.
+- The full set of required Day2 operators, including the Lifecycle Agent Operator.
 
 The seed SNO must exclude the following, which can be applied on the target SNO(s) as extra-manifests during the upgrade:
 
@@ -63,7 +62,6 @@ The seed SNO must exclude the following, which can be applied on the target SNO(
   - localvolume CR(s), if LSO is used.
   - storageclass CR(s) used in localvolumes.
   - lvmcluster CR, if LVMS is used.
-- OADP DataProtectionApplication CR.
 
 ### Shared Container Storage
 

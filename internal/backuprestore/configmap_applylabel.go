@@ -24,7 +24,7 @@ package backuprestore
 // resource-type lists. The shared validator's type-based rules (pooled LIST,
 // labelSelector, exclusions) therefore do not apply, so apply-label backups get their
 // own validation that enforces the documented apply-label contract
-// (docs/backuprestore-with-oadp.md, "LCA apply label annotation").
+// (docs/backup-and-restore.md, "LCA apply label annotation").
 //
 // The two-layer, Prep/Upgrade-shared contract mirrors ValidateBackupSelection:
 //   - Part 1 (structural) resolves each reference's exact group/version/resource via

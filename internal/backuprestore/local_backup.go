@@ -647,7 +647,7 @@ func (h *BRHandler) fetchResources(ctx context.Context, spec BackupSpec) ([]*uns
 
 	// When the apply-label annotation is present, the backup scope is limited
 	// exclusively to the resources named in the annotation, regardless of the
-	// resource types listed in the spec (see docs/backuprestore-with-oadp.md,
+	// resource types listed in the spec (see docs/backup-and-restore.md,
 	// section "LCA apply label annotation"). Fetch each named object directly
 	// instead of listing every resource of the included types.
 	if spec.ApplyLabel != "" {
