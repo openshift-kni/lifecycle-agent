@@ -23,6 +23,10 @@ local-prefix: "github.com/openshift-kni/lifecycle-agent"
 # new threshold to it. If project has multiple rules that match same path,
 # override rules should be listed in order from specific to more general rules.
 override:
+  # Enforce an agreed coverage floor on the local backup/restore engine so its
+  # unit/integration coverage does not silently regress (CNF-28680).
+  - path: ^internal/backuprestore$
+    threshold: 85
   # Increase coverage threshold to 100% for `foo` package
   # (default is 80, as configured above in this example)
   - path: ^pkg/lib/foo$

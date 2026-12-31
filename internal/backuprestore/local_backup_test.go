@@ -25,8 +25,10 @@ import (
 	"testing"
 
 	"github.com/go-logr/logr"
+	backupcontentv1 "github.com/openshift-kni/lifecycle-agent/api/backupcontent/v1"
 	ibuv1 "github.com/openshift-kni/lifecycle-agent/api/imagebasedupgrade/v1"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -688,4 +690,176 @@ spec:
 	assert.True(t, IsBRFailedValidationError(err),
 		"a non-NotFound GetConfigMaps error at Upgrade pre-pivot must be terminal, got: %v", err)
 	assert.Contains(t, err.Error(), "failed to get backup configmaps")
+}
+
+// allResourceFileNames returns every resource file name (joined) across all restore
+// group directories under a backup root, for asserting which resources were written.
+func allResourceFileNames(t *testing.T, root string) string {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	var joined string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(root, e.Name()))
+		require.NoError(t, err)
+		for _, f := range files {
+			joined += f.Name() + "\n"
+		}
+	}
+	return joined
+}
+
+// TestStartBackupSecondRunRemovesStaleFiles is the re-entrancy regression test: a
+// second StartBackup that captures a smaller resource set must not leave stale
+// resource files behind (prepareLocalBackupDir clears the directory first), and the
+// pruned backup must still restore successfully.
+func TestStartBackupSecondRunRemovesStaleFiles(t *testing.T) {
+	ctx := context.Background()
+
+	ns := newUnstructuredWithLabels("Namespace", "app-ns", "", nil)
+	cm1 := newUnstructuredWithLabels("ConfigMap", "cm1", "app-ns", nil)
+	cm2 := newUnstructuredWithLabels("ConfigMap", "cm2", "app-ns", nil)
+	bc := &backupcontentv1.BackupContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "bc", Namespace: "lca-ns"},
+		Spec: backupcontentv1.BackupContentSpec{
+			Namespaces:          []string{"app-ns"},
+			NamespacedResources: []backupcontentv1.ResourceSelector{{Kind: "configmaps"}},
+		},
+	}
+	h, tmp := startBackupTestHandler(t, "lca-ns", []runtime.Object{ns, cm1, cm2}, bc)
+	root := filepath.Join(tmp, LocalBackupPath)
+
+	// First backup captures both configmaps.
+	_, err := h.StartBackup(ctx, nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	require.NoError(t, err)
+	firstRun := allResourceFileNames(t, root)
+	assert.Contains(t, firstRun, "cm1")
+	assert.Contains(t, firstRun, "cm2")
+
+	// Remove cm2 so the second run captures a smaller set.
+	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	require.NoError(t, h.DynamicClient.Resource(cmGVR).Namespace("app-ns").Delete(ctx, "cm2", metav1.DeleteOptions{}))
+
+	// Second backup must leave no stale cm2 file behind.
+	_, err = h.StartBackup(ctx, nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	require.NoError(t, err)
+	secondRun := allResourceFileNames(t, root)
+	assert.Contains(t, secondRun, "cm1")
+	assert.NotContains(t, secondRun, "cm2", "a shrunk second backup must not leave the stale cm2 file behind")
+
+	// The pruned backup restores successfully (and cm2 is not resurrected).
+	rt, err := h.StartRestore(ctx, nil, []ibuv1.BackupContentRef{{Name: "bc"}})
+	require.NoError(t, err)
+	assert.Empty(t, rt.FailedRestores)
+	assert.Contains(t, rt.SucceededRestores, "ConfigMap/app-ns/cm1")
+	assert.NotContains(t, rt.SucceededRestores, "ConfigMap/app-ns/cm2",
+		"the stale resource must not be restored after being pruned from the backup")
+}
+
+// clusterScopedAPIResources advertises a cluster-scoped type (persistentvolumes)
+// and a namespace-scoped one (configmaps) for the fetchClusterScopedResources tests.
+func clusterScopedAPIResources() []*metav1.APIResourceList {
+	return []*metav1.APIResourceList{
+		{GroupVersion: "v1", APIResources: []metav1.APIResource{
+			{Name: "persistentvolumes", SingularName: "persistentvolume", Namespaced: false, Kind: "PersistentVolume"},
+			{Name: "configmaps", SingularName: "configmap", Namespaced: true, Kind: "ConfigMap"},
+		}},
+	}
+}
+
+// TestFetchClusterScopedResources verifies the oadpContent cluster-scoped fetch
+// path: a successful list, a label-selector-scoped list, an excluded kind, and a
+// propagated list error.
+func TestFetchClusterScopedResources(t *testing.T) {
+	ctx := context.Background()
+	apiLists := clusterScopedAPIResources()
+	failed := map[string]bool{}
+
+	t.Run("successful list returns all cluster-scoped resources", func(t *testing.T) {
+		dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(),
+			newUnstructuredWithLabels("PersistentVolume", "pv1", "", nil),
+			newUnstructuredWithLabels("PersistentVolume", "pv2", "", nil))
+		h := &BRHandler{DynamicClient: dc, Log: logr.Discard()}
+
+		res, err := h.fetchClusterScopedResources(ctx, "persistentvolumes", BackupSpec{Name: "b"}, apiLists, failed)
+		assert.NoError(t, err)
+		assert.ElementsMatch(t, []string{"pv1", "pv2"}, resourceNames(res))
+	})
+
+	t.Run("label selector is applied to the list", func(t *testing.T) {
+		dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(),
+			newUnstructuredWithLabels("PersistentVolume", "pv1", "", nil))
+
+		var gotSelector string
+		dc.PrependReactor("list", "persistentvolumes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			gotSelector = action.(clienttesting.ListAction).GetListRestrictions().Labels.String()
+			return false, nil, nil
+		})
+		h := &BRHandler{DynamicClient: dc, Log: logr.Discard()}
+
+		spec := BackupSpec{Name: "b", LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "keep"}}}
+		_, err := h.fetchClusterScopedResources(ctx, "persistentvolumes", spec, apiLists, failed)
+		assert.NoError(t, err)
+		assert.Equal(t, "app=keep", gotSelector, "the configured label selector must be passed to the list call")
+	})
+
+	t.Run("excluded kind yields no resources", func(t *testing.T) {
+		dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(),
+			newUnstructuredWithLabels("PersistentVolume", "pv1", "", nil))
+		h := &BRHandler{DynamicClient: dc, Log: logr.Discard()}
+
+		spec := BackupSpec{Name: "b", ExcludedClusterScopedResources: []string{"persistentvolumes"}}
+		res, err := h.fetchClusterScopedResources(ctx, "persistentvolumes", spec, apiLists, failed)
+		assert.NoError(t, err)
+		assert.Nil(t, res, "an excluded cluster-scoped kind must contribute no resources")
+	})
+
+	t.Run("list error is propagated", func(t *testing.T) {
+		dc := dynamicfake.NewSimpleDynamicClient(backupContentDynScheme(),
+			newUnstructuredWithLabels("PersistentVolume", "pv1", "", nil))
+		dc.PrependReactor("list", "persistentvolumes", func(action clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serrors.NewInternalError(fmt.Errorf("list boom"))
+		})
+		h := &BRHandler{DynamicClient: dc, Log: logr.Discard()}
+
+		_, err := h.fetchClusterScopedResources(ctx, "persistentvolumes", BackupSpec{Name: "b"}, apiLists, failed)
+		assert.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to list cluster-scoped resource")
+	})
+}
+
+// TestCleanupBackups verifies that CleanupBackups is a no-op when the local backup
+// directory is absent and removes it when present.
+func TestCleanupBackups(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("missing backup directory is a no-op", func(t *testing.T) {
+		tmp := t.TempDir()
+		origHostPath := hostPath
+		hostPath = tmp
+		t.Cleanup(func() { hostPath = origHostPath })
+
+		h := &BRHandler{Log: logr.Discard()}
+		assert.NoError(t, h.CleanupBackups(ctx))
+	})
+
+	t.Run("present backup directory is removed", func(t *testing.T) {
+		tmp := t.TempDir()
+		origHostPath := hostPath
+		hostPath = tmp
+		t.Cleanup(func() { hostPath = origHostPath })
+
+		backupPath := filepath.Join(tmp, LocalBackupPath)
+		require.NoError(t, os.MkdirAll(backupPath, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(backupPath, "checksums.sha256"), []byte("x"), 0o600))
+
+		h := &BRHandler{Log: logr.Discard()}
+		assert.NoError(t, h.CleanupBackups(ctx))
+
+		_, err := os.Stat(backupPath)
+		assert.True(t, os.IsNotExist(err), "the local backup directory must be removed")
+	})
 }
