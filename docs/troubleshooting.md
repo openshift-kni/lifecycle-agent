@@ -203,7 +203,7 @@ During Abort/Finalize LCA performs a cleanup. This includes:
 
 - Remove the old state root
 - Cleanup precaching resources
-- Delete OADP backups CRs
+- Delete the local backup directory (`/var/lib/containers/lca-backups`)
 - Remove IBU files from the file system
 
 If LCA fails to perform any of the above steps, it transitions to Abort/Finalize failed state.
@@ -231,24 +231,32 @@ stateroot="<stateroot to be deleted>"
 unshare -m /bin/sh -c "mount -o remount,rw /sysroot && rm -rf /sysroot/ostree/deploy/${stateroot}"
 ```
 
-### OADP backup cleanup
+### Local backup cleanup
 
-The main reason that this step can fail is connection failure between LCA and the backup backend. By restoring the connection and adding `lca.openshift.io/manual-cleanup-done` annotation, LCA can successfully cleanup backup resources.
+The backup is stored locally on the node under `/var/lib/containers/lca-backups`; there is no external backup backend, object storage, or Velero CRs to remove. This step can fail if the directory cannot be removed (for example, a busy or read-only mount).
 
-The following command can be used to check the backend connectivity:
+Inspect the directory from the LCA manager pod:
 
 ```bash
-$ oc get backupstoragelocations.velero.io -n openshift-adp
-NAME                          PHASE       LAST VALIDATED   AGE   DEFAULT
-dataprotectionapplication-1   Available   33s              8d    true
+oc exec -n openshift-lifecycle-agent -c manager "$(oc get pods -n openshift-lifecycle-agent -l app.kubernetes.io/name=lifecycle-agent-operator -o jsonpath='{.items[0].metadata.name}')" \
+  -- chroot /host /bin/bash -c "ls -R /var/lib/containers/lca-backups"
 ```
 
-Otherwise, user should manually remove all backup resources `backups.velero.io`, `restores.velero.io` and `deletebackuprequests.velero.io`. Then add `lca.openshift.io/manual-cleanup-done` annotation to IBU CR.
+If LCA cannot remove it automatically, delete the directory on the node and then add the `lca.openshift.io/manual-cleanup-done` annotation to the IBU CR so LCA retries the cleanup.
 
 ## LVMS volume contents not restored
 
 When LVMS is used to provide dynamic PV storage, it may not restore the PV contents when it is not configured correctly.
 Below, we provide some common symptoms and solutions in order to aid the user while troubleshooting such cases.
+
+> [!NOTE]
+> The symptoms and resolutions in this section apply to the **deprecated `oadpContent` path**, where PV preservation depends
+> on explicitly setting the Velero `Backup`/`Restore` fields (`persistentVolumes`, `logicalvolumes.topolvm.io`,
+> `restorePVs`, `restoreStatus`). On the **`backupContent` path** these are **always on**: LCA always clears the PV
+> `claimRef` and always restores `logicalvolumes` status, so there are no fields to set. For an LVMS-backed application,
+> just include the relevant kinds in the `BackupContent` — `persistentvolumes` and `logicalvolumes.topolvm.io` under
+> `clusterScopedResources` (and `volumesnapshotcontents` if volume snapshots are used). See
+> [Worked examples](backup-and-restore.md#worked-examples).
 
 ### Missing lvms-related fields in Backup CR
 
@@ -271,17 +279,15 @@ Events:
 
 The reason for this issue is that the application has restored its PVC and PV manifests correctly, but the
 `logicalvolume` associated to this PV hasn't been restored properly after pivot.
-Steps for its resolution were described in [Application backup and restore CRs](backuprestore-with-oadp.md#application-backup-and-restore-crs),
+Steps for its resolution were described in [Application backup and restore CRs](backup-and-restore.md#application-backup-and-restore-crs),
 and basically relates to also include `logicalvolumes.topolvm.io` in the application's Backup CR (see sample below).
 
 ```yaml
 apiVersion: velero.io/v1
 kind: Backup
 metadata:
-  labels:
-    velero.io/storage-location: default
   name: small-app
-  namespace: openshift-adp
+  namespace: openshift-lifecycle-agent
 spec:
   includedNamespaces:
   - test
@@ -338,9 +344,9 @@ NAMESPACE   NAME                                                                
 #### Resolution (missing restore fields)
 
 The reason for this issue was that the `logicalvolume` status was not preserved in the Restore CR, this is important
-because it explicitly instructs Velero about the reference to the volumes that need to be preserved after pivoting.
+because it explicitly instructs the restore about the reference to the volumes that need to be preserved after pivoting.
 
-Steps were described in [Application backup and restore CRs](backuprestore-with-oadp.md#application-backup-and-restore-crs),
+Steps were described in [Application backup and restore CRs](backup-and-restore.md#application-backup-and-restore-crs),
 and basically relates to also include the corresponding fields in the application's Restore CR (see sample below).
 
 ```yaml
@@ -348,9 +354,7 @@ apiVersion: velero.io/v1
 kind: Restore
 metadata:
   name: sample-vote-app
-  namespace: openshift-adp
-  labels:
-    velero.io/storage-location: default
+  namespace: openshift-lifecycle-agent
   annotations:
     lca.openshift.io/apply-wave: "3"
 spec:
