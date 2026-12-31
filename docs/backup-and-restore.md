@@ -48,8 +48,8 @@ directory. There is no object storage to clean up and no Velero `Restore` CRs to
 
 - No OADP operator, object storage, or `DataProtectionApplication` CR is required.
 - The target SNO must have a dedicated partition for `/var/lib/containers`, where the local backup directory lives. This is already a general IBU prerequisite (see [image-based-upgrade.md](image-based-upgrade.md#target-sno-prerequisites)).
-- To use `spec.backupContent`, the target must be upgraded with a **new-format seed image** (one whose
-  LCA supports `BackupContent`). With an older seed the field is not understood and the upgrade would
+- To use `spec.backupContent`, the target's LCA must support `BackupContent` and the upgrade must use a
+  **new-format seed image**. An LCA from before this release drops the field, and the upgrade would
   proceed with no application backup. See [Additional rules for BackupContent](#additional-rules-for-backupcontent)
   and [Published capability information](image-based-upgrade.md#published-capability-information).
 
@@ -274,6 +274,7 @@ spec:
 >
 > 1. Depending on your ACM configuration the `open-cluster-management-image-pull-credentials` secret may or may not exist. If your `multiclusterhub` CR has `.spec.imagePullSecret` defined and the secret exists in the `open-cluster-management-agent` namespace, keep it; otherwise remove that name.
 > 2. If ACM is below 2.10 and MCE is below 2.5.0, remove the `priorityclasses.scheduling.k8s.io` entry.
+> 3. On IBGU-managed spokes, add `open-cluster-management:klusterlet-work:ibu-role` to the `clusterroles.rbac.authorization.k8s.io` names.
 
 There are two local storage implementations for SNO: Local Storage Operator (LSO) and Logical Volume
 Manager Storage (LVMS). The persistent volumes must be provided by either LSO or LVMS on a given target

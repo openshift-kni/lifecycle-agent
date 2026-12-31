@@ -564,7 +564,7 @@ Pre-pivot:
 
 - LCA collects the required cluster specific info/artifacts and stores them in the new state root. This includes hostname, nmconnection files, cluster ID, NodeIP and various OCP platform CRs(i.e., imagecontentimagecontentsourcepolicies, localvolumes.local.storage.openshift.io) from etcd.
 - If LVMS is used, automatically update dynamic PVs with `.spec.persistentVolumeReclaimPolicy=Delete` to `Retain`.
-- Captures the configured backup content (via the `backupContent` field, or the deprecated `oadpContent` field) into the local backup directory on the new state root. Refer to [backup-and-restore](backup-and-restore.md).
+- Captures the configured backup content (via the `backupContent` field, or the deprecated `oadpContent` field) into the local backup directory (`/var/lib/containers/lca-backups`), which is read again after the pivot. Refer to [backup-and-restore](backup-and-restore.md).
 - Stores CRs specified by the `extraManifests` field in the IBU spec as well as the CRs described in the ZTP policies bound to the cluster for the target OCP version to the new state root.
 - Stores LVM config to the new state root.
 - Stores a copy of the IBU CR to the new state root.
