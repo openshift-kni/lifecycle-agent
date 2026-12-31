@@ -128,6 +128,15 @@ func TestBackupRestoreRoundTripSucceeds(t *testing.T) {
 		"metadata": map[string]interface{}{"name": "cm", "namespace": "app-ns", "uid": "cm-uid"},
 		"data":     map[string]interface{}{"k": "v"},
 	}}
+	// cm2 lives in wave 2. Its kind order (ConfigMap, 5) is lower than wave 1's
+	// Service (7), so a flattened global kind sort would place it before the
+	// Service; only wave-group ordering keeps wave 1's Service ahead of it. This
+	// is what makes the cross-wave assertion below fail if wave grouping breaks.
+	cm2 := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1", "kind": "ConfigMap",
+		"metadata": map[string]interface{}{"name": "cm2", "namespace": "app-ns"},
+		"data":     map[string]interface{}{"k2": "v2"},
+	}}
 	sa := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": "v1", "kind": "ServiceAccount",
 		"metadata": map[string]interface{}{"name": "sa", "namespace": "app-ns"},
@@ -160,8 +169,16 @@ func TestBackupRestoreRoundTripSucceeds(t *testing.T) {
 		"spec":     map[string]interface{}{"size": int64(3)},
 	}}
 
-	// Stage a real backup on disk via the production write pass: wave 1 holds the
-	// core objects and the CRD, wave 2 holds the custom resource that depends on it.
+	// Stage a real backup on disk via the production write pass. Wave 1 holds the
+	// core namespaced objects; wave 2 holds the CRD and the custom resource that
+	// depends on it, plus a second ConfigMap.
+	//
+	// The wave 1 resources are listed in *reverse* kind order (Service first,
+	// Namespace last) so the "Namespace before ConfigMap before Service" ordering
+	// below can only hold if sortResourcesByWave actually reorders them — the
+	// fixture no longer arrives pre-sorted. The CRD is placed in wave 2 so that it
+	// ending up first in SucceededRestores proves the CRD-first apply pass, not the
+	// wave ordering (wave 2 is applied after wave 1).
 	writer := &BRHandler{Log: logr.Discard()}
 	backupDir, err := prepareLocalBackupDir()
 	require.NoError(t, err)
@@ -169,12 +186,12 @@ func TestBackupRestoreRoundTripSucceeds(t *testing.T) {
 		{
 			spec:      BackupSpec{Name: "wave1"},
 			restore:   &RestoreSpec{ApplyWave: "1"},
-			resources: []*unstructured.Unstructured{nsObj, crd, cm, sa, secret, svc},
+			resources: []*unstructured.Unstructured{svc, secret, sa, cm, nsObj},
 		},
 		{
 			spec:      BackupSpec{Name: "wave2"},
 			restore:   &RestoreSpec{ApplyWave: "2"},
-			resources: []*unstructured.Unstructured{widget},
+			resources: []*unstructured.Unstructured{widget, cm2, crd},
 		},
 	}
 	require.NoError(t, writer.writeCollectedBackups(backupDir, collected, &BackupTracker{}))
@@ -201,21 +218,30 @@ func TestBackupRestoreRoundTripSucceeds(t *testing.T) {
 	rt, err := h.StartRestore(ctx, nil, []ibuv1.BackupContentRef{{Name: "bc"}})
 	require.NoError(t, err)
 	require.Empty(t, rt.FailedRestores)
-	require.Len(t, rt.SucceededRestores, 7, "every backed-up resource must be restored")
+	require.Len(t, rt.SucceededRestores, 8, "every backed-up resource must be restored")
 
 	// CRDs are applied before everything else, regardless of their configured wave.
+	// The CRD is staged in wave 2, so its appearing first can only come from the
+	// CRD-first apply pass, not from wave ordering.
 	assert.Equal(t, "CustomResourceDefinition//widgets.example.io", rt.SucceededRestores[0],
 		"the CRD must be applied before any other resource")
 
-	// Within-wave kind order (Namespace wave-order 0 < ConfigMap 5 < Service 7) and
-	// cross-wave order (wave 1 Service before wave 2 Widget) are both respected.
 	order := rt.SucceededRestores
+	// Within-wave kind order (Namespace wave-order 0 < ConfigMap 5 < Service 7).
+	// Wave 1 is staged in reverse kind order, so these only hold if
+	// sortResourcesByWave reorders it.
 	assert.Less(t, indexOf(order, "Namespace//app-ns"), indexOf(order, "ConfigMap/app-ns/cm"),
 		"Namespace must be restored before ConfigMap (within-wave kind order)")
 	assert.Less(t, indexOf(order, "ConfigMap/app-ns/cm"), indexOf(order, "Service/app-ns/svc"),
 		"ConfigMap must be restored before Service (within-wave kind order)")
+	// Cross-wave order: wave 1's Service (kind order 7) must be restored before
+	// wave 2's ConfigMap (kind order 5). A global kind sort would invert this, so
+	// it holds only because waves are applied as ordered groups.
+	assert.Less(t, indexOf(order, "Service/app-ns/svc"), indexOf(order, "ConfigMap/app-ns/cm2"),
+		"wave 1 resources must be restored before wave 2 resources (wave-group order)")
+	// The wave 2 custom resource is restored after its wave 1 dependencies too.
 	assert.Less(t, indexOf(order, "Service/app-ns/svc"), indexOf(order, "Widget/app-ns/w1"),
-		"wave 1 resources must be restored before wave 2 resources")
+		"wave 1 resources must be restored before the wave 2 custom resource")
 
 	nsGVR := schema.GroupVersionResource{Version: "v1", Resource: "namespaces"}
 	cmGVR := schema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
