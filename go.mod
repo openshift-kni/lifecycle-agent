@@ -22,7 +22,7 @@ require (
 	github.com/openshift/lvm-operator/v4 v4.0.0-20260605114020-f1424ab8f6c9
 	github.com/operator-framework/api v0.47.1
 	github.com/otiai10/copy v1.14.0
-	github.com/pelletier/go-toml v1.9.5
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/samber/lo v1.53.0
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cobra v1.10.2
