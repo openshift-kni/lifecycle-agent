@@ -152,6 +152,16 @@ func (s *SeedCreator) CreateSeedImage() error {
 	s.log.Info("Creating seed image")
 	ctx := context.TODO()
 
+	// Every seed generation attempt is a fresh lca-cli process started from a fresh
+	// SeedGenerator CR (the controller's retry model is always delete + recreate), so
+	// there is no legitimate cross-invocation resume to preserve. Reset the
+	// attempt-local state before anything is created or copied so that stale RunOnce
+	// markers and stale backup outputs from a prior, externally-killed attempt cannot
+	// cause steps to be skipped or collide with the new run.
+	if err := s.resetSeedGenerationState(); err != nil {
+		return fmt.Errorf("failed to reset seed generation state: %w", err)
+	}
+
 	if err := s.copyConfigurationFiles(); err != nil {
 		return fmt.Errorf("failed to add configuration files: %w", err)
 	}
@@ -246,6 +256,76 @@ func (s *SeedCreator) CreateSeedImage() error {
 	}
 
 	return nil
+}
+
+// resetSeedGenerationState clears all attempt-local state at the start of a seed
+// generation run so that a retry always starts clean. It removes the RunOnce markers
+// (BackupChecksDir), the stale backup outputs (backupDir, e.g. a leftover ostree
+// .origin that would otherwise fail backupOstreeOrigin), and the seed data
+// (SeedDataDir).
+//
+// When recert validation is enabled, a stale recert.done marker is evidence that a
+// prior attempt force-expired the seed cluster crypto. If its backed-up certificates
+// (BackupCertsDir) are still present, that attempt was killed before restoring them,
+// so the original crypto is restored first (Option A: restore-crypto-before-reset) so
+// the node returns to a known-good state before this attempt begins; otherwise a fresh
+// attempt that fails before its own recert step would leave the seed SNO force-expired.
+// If the marker is present but BackupCertsDir is gone, the crypto was already restored
+// (RestoreOriginalSeedCrypto consumes BackupCertsDir on success), so there is nothing
+// to restore and we must not block the retry by attempting it again. BackupCertsDir is
+// otherwise left untouched: its cleanup is tracked separately (OCPBUGS-135352).
+func (s *SeedCreator) resetSeedGenerationState() error {
+	if !s.recertSkipValidation {
+		if err := s.restoreSeedCryptoIfInterrupted(); err != nil {
+			return err
+		}
+	}
+
+	for _, dir := range []string{s.paths.BackupChecksDir, s.backupDir, s.paths.SeedDataDir} {
+		s.log.Infof("Resetting seed generation state, removing %s", dir)
+		if err := os.RemoveAll(dir); err != nil {
+			return fmt.Errorf("failed to remove %s: %w", dir, err)
+		}
+	}
+
+	return nil
+}
+
+// restoreSeedCryptoIfInterrupted restores the original seed crypto when a prior attempt
+// force-expired it but was killed before restoring. It is a no-op unless both the
+// recert.done marker and the preserved BackupCertsDir are present. See
+// resetSeedGenerationState for the rationale.
+func (s *SeedCreator) restoreSeedCryptoIfInterrupted() error {
+	recertMarker := path.Join(s.paths.BackupChecksDir, "recert.done")
+	markerPresent, err := pathExists(recertMarker)
+	if err != nil {
+		return fmt.Errorf("failed to check recert marker %s: %w", recertMarker, err)
+	}
+	certsPresent, err := pathExists(s.paths.BackupCertsDir)
+	if err != nil {
+		return fmt.Errorf("failed to check backup certs dir %s: %w", s.paths.BackupCertsDir, err)
+	}
+	if !markerPresent || !certsPresent {
+		return nil
+	}
+
+	s.log.Info("Stale recert.done marker found from a prior attempt, restoring original seed crypto before reset")
+	if err := s.ops.RestoreOriginalSeedCrypto(s.recertContainerImage, s.authFile); err != nil {
+		return fmt.Errorf("failed to restore original seed crypto during reset: %w", err)
+	}
+	return nil
+}
+
+// pathExists reports whether path exists, distinguishing a genuine absence from a
+// stat error that should not be silently treated as "absent".
+func pathExists(path string) (bool, error) {
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("stat %q: %w", path, err)
+	}
+	return true, nil
 }
 
 func (s *SeedCreator) copyConfigurationFiles() error {
