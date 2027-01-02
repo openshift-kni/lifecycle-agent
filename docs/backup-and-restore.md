@@ -220,9 +220,10 @@ silently applying the leftover backup.
 
 ### Worked examples
 
-The examples below mirror the published spoke-side reference CRs
-(`lca.openshift.io/v1` `BackupContent`, maintained in the telco-reference repo under
-CNF-28676). They are the native equivalents of the deprecated Velero `Backup`/`Restore`
+The examples below are spoke-side `lca.openshift.io/v1` `BackupContent` CRs. The
+telco-reference repo publishes the hub-side equivalents used on the IBGU path, from
+which TALM creates these (see [Hub-driven upgrades with IBGU](#hub-driven-upgrades-with-ibgu)).
+They are the native equivalents of the deprecated Velero `Backup`/`Restore`
 examples shown later in this document. Because `BackupContent` can select objects by
 name, the scoping that previously required the `lca.openshift.io/apply-label`
 annotation is expressed directly through per-entry `names`.
