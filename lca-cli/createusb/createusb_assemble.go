@@ -484,6 +484,22 @@ func assembleMedia(ctx context.Context, log *logrus.Logger, m *Manifest, isoResu
 		return nil, err
 	}
 
+	// Compute per-partition checksums and write the media.checksums.json manifest to both the
+	// staging root (which will be copied onto the ibi-images partition beside digests.json) and
+	// beside the output for CI auditing, before the payload is measured for partition sizing.
+	// The checksums file is small (<1 KiB) and the partition sizing has ample headroom (10%
+	// free-space plus 256 MiB metadata overhead, floor 8 GiB), so the marginal size is safe.
+	if err = computeAndWriteChecksums(log, m.Mode, isoPath, stagingRoot, p3Root, imgPath); err != nil {
+		return nil, fmt.Errorf("computing media checksums: %w", err)
+	}
+
+	// Re-measure the staged tree now that the checksums manifest has been added, so the
+	// partition is sized to the actual payload including the manifest.
+	payloadBytes, err = measureTree(stagingRoot)
+	if err != nil {
+		return nil, err
+	}
+
 	// Size the ibi-images partition to the measured payload (floored at p2MinReservationBytes) and
 	// recompute the container size, then enforce the USB-size budget against the resulting final
 	// image size. An oversized payload fails here, at planning time, with a clear size error --
