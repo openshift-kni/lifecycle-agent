@@ -2,7 +2,7 @@
 # Manager
 - key: manager
   source: quay.io/openshift-kni/lifecycle-agent-operator:4.14.0
-  target: quay.io/redhat-user-workloads/telco-5g-tenant/lifecycle-agent-4-14@sha256:9047e55e0fbc99ff461bcd8239c6e7389605c2cc339cad38ce1875f3fa65f1a3
+  target: quay.io/redhat-user-workloads/telco-5g-tenant/lifecycle-agent-4-14@sha256:d20c9b66c6c61eaeb7e769e241c3c0eede365f9a32b3311162a483d571286193
 #
 # Recert
 - key: recert_image
