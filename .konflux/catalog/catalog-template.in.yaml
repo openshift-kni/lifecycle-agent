@@ -36,6 +36,32 @@ entries:
     name: stable
     package: lifecycle-agent
     schema: olm.channel
+  # Frozen seed-format-4 channel for seed generation with older LCA versions.
+  # CNF-30687: keep the head at v4.22.4; do not add the rolling bundle or
+  # future bundles containing local backup/restore and seed format 5.
+  - entries:
+      # v4.22.0
+      - name: lifecycle-agent.v4.22.0
+        skipRange: '>=4.20.0 <4.22.0'
+      # v4.22.1
+      - name: lifecycle-agent.v4.22.1
+        replaces: lifecycle-agent.v4.22.0
+        skipRange: '>=4.20.0 <4.22.1'
+      # v4.22.2
+      - name: lifecycle-agent.v4.22.2
+        replaces: lifecycle-agent.v4.22.1
+        skipRange: '>=4.20.0 <4.22.2'
+      # v4.22.3
+      - name: lifecycle-agent.v4.22.3
+        replaces: lifecycle-agent.v4.22.2
+        skipRange: '>=4.20.0 <4.22.3'
+      # v4.22.4
+      - name: lifecycle-agent.v4.22.4
+        replaces: lifecycle-agent.v4.22.3
+        skipRange: '>=4.20.0 <4.22.4'
+    name: "4.22-seed"
+    package: lifecycle-agent
+    schema: olm.channel
   # Channel entries for '4.22' channel
   - entries:
       # v4.22.0
