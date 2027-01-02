@@ -273,7 +273,11 @@ spec:
 
 > [!NOTE]
 >
-> 1. Depending on your ACM configuration the `open-cluster-management-image-pull-credentials` secret may or may not exist. If your `multiclusterhub` CR has `.spec.imagePullSecret` defined and the secret exists in the `open-cluster-management-agent` namespace, keep it; otherwise remove that name.
+> 1. Keep the `open-cluster-management-image-pull-credentials` secret. ACM creates it for every managed cluster
+>    imported in the default (non-hosted) mode on ACM 2.9 / MCE 2.4 and later, even when the `multiclusterhub` CR
+>    sets no `.spec.imagePullSecret` (the secret then holds an empty docker config). Remove that name only if the
+>    secret is absent from the `open-cluster-management-agent` namespace on the managed cluster, as it can be with an
+>    older hub: LCA fails validation on a named object that does not exist.
 > 2. If ACM is below 2.10 and MCE is below 2.5.0, remove the `priorityclasses.scheduling.k8s.io` entry.
 > 3. On IBGU-managed spokes, add `open-cluster-management:klusterlet-work:ibu-role` to the `clusterroles.rbac.authorization.k8s.io` names.
 
@@ -477,8 +481,11 @@ spec:
 
 > [!IMPORTANT]
 >
-> 1. Depending on Red Hat's ACM configuration the `v1/secrets/open-cluster-management-agent/open-cluster-management-image-pull-credentials` object must be required to back up or not. Please, make sure if your multiclusterhub CR has `.spec.imagePullSecret`
-> defined and the secret exists on the open-cluster-management-agent namespace in your hub cluster. If it does not exist, you can safely remove it from the `apply-label` annotation.
+> 1. Keep `v1/secrets/open-cluster-management-agent/open-cluster-management-image-pull-credentials` in the
+>    `apply-label` annotation. ACM creates this secret for every managed cluster imported in the default (non-hosted)
+>    mode on ACM 2.9 / MCE 2.4 and later, even when the `multiclusterhub` CR sets no `.spec.imagePullSecret`. Remove it
+>    only if the secret is absent from the `open-cluster-management-agent` namespace on the managed cluster, as it can
+>    be with an older hub: every `apply-label` object must exist.
 > 2. If ACM is below 2.10, and MCE is below 2.5.0, the `scheduling.k8s.io/v1/priorityclasses/klusterlet-critical` must be excluded from `lca.openshift.io/apply-label`, along with `priorityclasses.scheduling.k8s.io` from `spec.includedClusterScopedResources`.
 
 There are two local storage implementations for SNO. One is provided by Local Storage Operator (LSO), and the other is provided by Logical Volume Manager Storage (LVMS). The persistent volumes must be provided by either LSO or LVMS on a given target cluster for IBU, not both.
